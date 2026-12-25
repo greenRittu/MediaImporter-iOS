@@ -15,6 +15,93 @@ jobs:
           mkdir -p Payload/MIProbe.app
           cat > Probe.swift <<'END_SWIFT'
           import Foundation
+          import SwiftUI
+          import VisionKit
+          import Vision
+          import AVFoundation
+
+          private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+              func urlSession(_ session: URLSession, task: URLSessionTask,
+                              willPerformHTTPRedirection response: HTTPURLResponse,
+                              newRequest request: URLRequest,
+                              completionHandler: @escaping (URLRequest?) -> Void) {
+                  completionHandler(nil)
+              }
+          }
+
+          private func receive(_ code: String) async throws -> [Target] {
+              let parts = code.components(separatedBy: "|")
+              guard parts.count == 3, parts[0] == "MI3", validHex(parts[2], 64),
+                    let url = URL(string: parts[1]), let host = url.host, let port = url.port,
+                    (1024...65535).contains(port),
+                    parts[1] == "http://\(host):\(port)\(url.path)",
+                    url.path.range(of: "^/[0-9A-F]{40}/list[.]json$", options: .regularExpression) != nil
+              else { throw URLError(.badURL) }
+              let octets = host.components(separatedBy: ".").compactMap { UInt8($0) }
+              guard octets.count == 4, octets.map({ String($0) }).joined(separator: ".") == host,
+                    octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) ||
+                    (octets[0] == 172 && (16...31).contains(octets[1])) else { throw URLError(.badURL) }
+              let config = URLSessionConfiguration.ephemeral
+              config.timeoutIntervalForResource = 35
+              config.waitsForConnectivity = true
+              config.connectionProxyDictionary = [:]
+              let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+              defer { session.invalidateAndCancel() }
+              let (stream, response) = try await session.bytes(from: url)
+              guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                    (1...2_000_000).contains(Int(http.expectedContentLength)),
+                    http.mimeType == "application/json" else { throw URLError(.badServerResponse) }
+              var data = Data()
+              for try await byte in stream {
+                  guard data.count < 2_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
+                  data.append(byte)
+              }
+              guard hex(SHA256.hash(data: data)) == parts[2] else { throw URLError(.cannotDecodeContentData) }
+              let rows = try JSONDecoder().decode([Target].self, from: data)
+              guard (1...10000).contains(rows.count),
+                    Set(rows.map { $0.tag }).count == rows.count,
+                    Set(rows.map { $0.sha }).count == rows.count,
+                    rows.allSatisfy({ validHex($0.tag, 64) && validHex($0.sha, 64) && $0.size > 0 && $0.hints.isEmpty })
+              else { throw URLError(.cannotParseResponse) }
+              return rows
+          }
+
+          @MainActor
+          private struct Camera33: UIViewControllerRepresentable {
+              let finish: (String?) -> Void
+              func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+              func makeUIViewController(context: Context) -> DataScannerViewController {
+                  let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                      qualityLevel: .balanced, recognizesMultipleItems: false, isHighlightingEnabled: true)
+                  scanner.delegate = context.coordinator
+                  Task { @MainActor in
+                      do { try scanner.startScanning() } catch { finish(nil) }
+                  }
+                  return scanner
+              }
+              func updateUIViewController(_ controller: DataScannerViewController, context: Context) {}
+              static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: Coordinator) {
+                  controller.stopScanning()
+              }
+              @MainActor final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+                  var sent = false
+                  let finish: (String?) -> Void
+                  init(finish: @escaping (String?) -> Void) { self.finish = finish }
+                  func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+                      guard !sent else { return }
+                      for item in addedItems {
+                          if case .barcode(let barcode) = item, let text = barcode.payloadStringValue, text.hasPrefix("MI3|") {
+                              sent = true
+                              scanner.stopScanning()
+                              finish(text)
+                              return
+                          }
+                      }
+                  }
+              }
+          }
+
+          import Foundation
           import Photos
           import CryptoKit
 
@@ -37,7 +124,7 @@ jobs:
           private func tags(_ identifier: String) -> Set<String> {
               guard let first = identifier.split(separator: "/").first,
                     let id = UUID(uuidString: String(first)) else { return [] }
-              return Set([id.uuidString, id.uuidString.lowercased()].map { String(digest($0).prefix(12)) })
+              return [digest(id.uuidString), String(digest(id.uuidString).prefix(12)), String(digest(id.uuidString.lowercased()).prefix(12))]
           }
 
           private final class StreamHash: @unchecked Sendable {
@@ -76,7 +163,9 @@ jobs:
                   let options = PHFetchOptions()
                   options.includeHiddenAssets = false
                   options.includeAllBurstAssets = true
-                  let photos = PHAsset.fetchAssets(with: .image, options: options)
+                  let fromQR = sample.first?.tag.count == 64
+                  let photos = PHAsset.fetchAssets(with: options)
+                  let targets = Dictionary(uniqueKeysWithValues: sample.map { ($0.sha, $0) })
                   let names = Set(sample.flatMap { $0.hints })
                   let keys = Set(sample.map { $0.tag })
                   var matches = [String: Set<String>]()
@@ -87,12 +176,14 @@ jobs:
                       let asset = photos.object(at: i)
                       let hints = tags(asset.localIdentifier)
                       let byID = !hints.isDisjoint(with: keys)
-                      for resource in PHAssetResource.assetResources(for: asset) where resource.type == .photo {
+                      if fromQR && !byID { continue }
+                      if asset.isHidden || (fromQR && asset.isFavorite) { continue }
+                      for resource in PHAssetResource.assetResources(for: asset) where resource.type == .photo || resource.type == .video {
                           guard byID || names.contains(digest(resource.originalFilename.uppercased())) else { continue }
                           candidates += 1
                           do {
                               let (sha, size) = try await read(resource)
-                              guard let target = sample.first(where: { $0.sha == sha && $0.size == size }) else { continue }
+                              guard let target = targets[sha], target.size == size else { continue }
                               matches[sha, default: []].insert(asset.localIdentifier)
                               if hints.contains(target.tag) { bridge.insert(sha) }
                           } catch { failures += 1 }
@@ -102,7 +193,7 @@ jobs:
                   let repeated = matches.count - unique.count
                   let linked = Set(unique.keys).intersection(bridge).count
                   return """
-                  Доступно записей фото: \(photos.count)
+                  Доступно фото и видео: \(photos.count)
                   Кандидатов: \(candidates)
                   Одно совпадение SHA-256: \(unique.count) из \(sample.count)
                   Несколько совпадений: \(repeated)
@@ -121,6 +212,7 @@ jobs:
           }
 
           struct ContentView: View {
+              @State private var camera = false
               @State private var choosing = false
               @State private var sample: [Target] = []
               @State private var status = "Готово к проверке"
@@ -129,10 +221,13 @@ jobs:
                   NavigationStack {
                       List {
                           Section("Проверка оригиналов") {
-                              Button("Открыть файл проверки JSON") { choosing = true }.disabled(busy)
+                              Button { Task { await openCamera() } } label: {
+                                  Label("Сканировать QR с ПК", systemImage: "qrcode.viewfinder")
+                              }.buttonStyle(.borderedProminent).disabled(busy)
+                              Button("Выбрать JSON вручную") { choosing = true }.disabled(busy)
                               Text("В списке: \(sample.count)")
                               Label("Без удаления и выгрузки фото", systemImage: "lock.shield")
-                              Text("Имена помогают найти кандидатов. Содержимое сверяется по SHA-256. Скрытые фото и загрузка из iCloud исключены.")
+                              Text("Сканируй код из карты Media Importer 1.33 в домашней сети. Оригиналы сверяются на iPhone. Скрытые и загрузка из iCloud исключены, для QR также исключено избранное.")
                                   .font(.subheadline)
                           }
                           Section("Результат") {
@@ -145,6 +240,18 @@ jobs:
                               .foregroundStyle(.secondary)
                       }
                       .navigationTitle("MI Проверка")
+                      .sheet(isPresented: $camera) {
+                          NavigationStack {
+                              Camera33 { code in
+                                  camera = false
+                                  guard let code else { status = "Не удалось запустить камеру."; return }
+                                  Task { await loadQR(code) }
+                              }
+                              .navigationTitle("QR из карты iPhone")
+                              .navigationBarTitleDisplayMode(.inline)
+                              .toolbar { Button("Закрыть") { camera = false } }
+                          }
+                      }
                       .fileImporter(isPresented: $choosing, allowedContentTypes: [.json]) { result in
                           sample = []
                           do {
@@ -165,6 +272,31 @@ jobs:
                               status = "Список загружен. Сверка выполняется на iPhone."
                           } catch { status = "Список не загружен. Выбери файл MI_Old31.json." }
                       }
+                  }
+              }
+
+              @MainActor private func openCamera() async {
+                  guard DataScannerViewController.isSupported, await AVCaptureDevice.requestAccess(for: .video),
+                        DataScannerViewController.isAvailable else {
+                      status = "Камера недоступна. Проверь разрешение в настройках."
+                      return
+                  }
+                  sample = []
+                  status = "Наведи камеру на QR с ПК"
+                  camera = true
+              }
+
+              @MainActor private func loadQR(_ code: String) async {
+                  busy = true
+                  status = "Получаю список по локальной сети…"
+                  do {
+                      sample = try await receive(code)
+                      busy = false
+                      await run()
+                  } catch {
+                      sample = []
+                      busy = false
+                      status = "Список не получен. Проверь локальную сеть, на ПК покажи новый QR. " + error.localizedDescription
                   }
               }
 
@@ -204,17 +336,44 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.2</string>
+          	<string>0.3</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>2</string>
+          	<string>3</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
           	<string>17.0</string>
+          	<key>NSAppTransportSecurity</key>
+          	<dict>
+          		<key>NSAllowsLocalNetworking</key>
+          		<true/>
+          		<key>NSExceptionDomains</key>
+          		<dict>
+          			<key>10.0.0.0/8</key>
+          			<dict>
+          				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+          				<true/>
+          			</dict>
+          			<key>172.16.0.0/12</key>
+          			<dict>
+          				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+          				<true/>
+          			</dict>
+          			<key>192.168.0.0/16</key>
+          			<dict>
+          				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+          				<true/>
+          			</dict>
+          		</dict>
+          	</dict>
+          	<key>NSCameraUsageDescription</key>
+          	<string>Сканирование QR с компьютера для проверки архива.</string>
+          	<key>NSLocalNetworkUsageDescription</key>
+          	<string>Получение контрольных сумм с ПК по одноразовой ссылке.</string>
           	<key>NSPhotoLibraryUsageDescription</key>
           	<string>Проверить оригиналы из архива по SHA-256 на этом iPhone. Без отправки и удаления.</string>
           	<key>UIDeviceFamily</key>
