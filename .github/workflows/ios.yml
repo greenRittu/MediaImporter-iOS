@@ -1,0 +1,246 @@
+name: MI PhotoKit Probe
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Compile for iPhone
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p Payload/MIProbe.app
+          cat > Probe.swift <<'END_SWIFT'
+          import Foundation
+          import Photos
+          import CryptoKit
+
+          struct Target: Decodable, Sendable {
+              let hints: Set<String>
+              let sha: String
+              let tag: String
+              let size: Int
+          }
+
+          private func hex(_ digest: SHA256.Digest) -> String {
+              digest.map { String(format: "%02x", $0) }.joined()
+          }
+
+          private func digest(_ text: String) -> String {
+              hex(SHA256.hash(data: Data(text.utf8)))
+          }
+
+          // The short log tag is only a hint. Never use it to authorize changes.
+          private func tags(_ identifier: String) -> Set<String> {
+              guard let first = identifier.split(separator: "/").first,
+                    let id = UUID(uuidString: String(first)) else { return [] }
+              return Set([id.uuidString, id.uuidString.lowercased()].map { String(digest($0).prefix(12)) })
+          }
+
+          private final class StreamHash: @unchecked Sendable {
+              private let lock = NSLock()
+              private var sha = SHA256()
+              private var count = 0
+              func append(_ bytes: Data) {
+                  lock.lock()
+                  defer { lock.unlock() }
+                  sha.update(data: bytes)
+                  count += bytes.count
+              }
+              func finish() -> (String, Int) {
+                  lock.lock()
+                  defer { lock.unlock() }
+                  return (hex(sha.finalize()), count)
+              }
+          }
+
+          private func read(_ resource: PHAssetResource) async throws -> (String, Int) {
+              let options = PHAssetResourceRequestOptions()
+              options.isNetworkAccessAllowed = false
+              let stream = StreamHash()
+              return try await withCheckedThrowingContinuation { continuation in
+                  PHAssetResourceManager.default().requestData(for: resource, options: options,
+                      dataReceivedHandler: { stream.append($0) },
+                      completionHandler: { error in
+                          if let error { continuation.resume(throwing: error) }
+                          else { continuation.resume(returning: stream.finish()) }
+                      })
+              }
+          }
+
+          enum Library {
+              static func scan(sample: [Target], progress: @escaping @MainActor (String) -> Void) async -> String {
+                  let options = PHFetchOptions()
+                  options.includeHiddenAssets = false
+                  options.includeAllBurstAssets = true
+                  let photos = PHAsset.fetchAssets(with: .image, options: options)
+                  let names = Set(sample.flatMap { $0.hints })
+                  let keys = Set(sample.map { $0.tag })
+                  var matches = [String: Set<String>]()
+                  var bridge = Set<String>()
+                  var failures = 0, candidates = 0
+                  for i in 0..<photos.count {
+                      if i % 100 == 0 { await progress("Проверено записей \(i) из \(photos.count)") }
+                      let asset = photos.object(at: i)
+                      let hints = tags(asset.localIdentifier)
+                      let byID = !hints.isDisjoint(with: keys)
+                      for resource in PHAssetResource.assetResources(for: asset) where resource.type == .photo {
+                          guard byID || names.contains(digest(resource.originalFilename.uppercased())) else { continue }
+                          candidates += 1
+                          do {
+                              let (sha, size) = try await read(resource)
+                              guard let target = sample.first(where: { $0.sha == sha && $0.size == size }) else { continue }
+                              matches[sha, default: []].insert(asset.localIdentifier)
+                              if hints.contains(target.tag) { bridge.insert(sha) }
+                          } catch { failures += 1 }
+                      }
+                  }
+                  let unique = matches.filter { $0.value.count == 1 }
+                  let repeated = matches.count - unique.count
+                  let linked = Set(unique.keys).intersection(bridge).count
+                  return """
+                  Доступно записей фото: \(photos.count)
+                  Кандидатов: \(candidates)
+                  Одно совпадение SHA-256: \(unique.count) из \(sample.count)
+                  Несколько совпадений: \(repeated)
+                  Без совпадения: \(sample.count - matches.count)
+                  Совпал также признак UUID: \(linked)
+                  Ошибок чтения: \(failures)
+                  """
+              }
+          }
+          import SwiftUI
+          import UniformTypeIdentifiers
+
+          @main
+          struct CleanerApp: App {
+              var body: some Scene { WindowGroup { ContentView() } }
+          }
+
+          struct ContentView: View {
+              @State private var choosing = false
+              @State private var sample: [Target] = []
+              @State private var status = "Готово к проверке"
+              @State private var busy = false
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section("Проверка оригиналов") {
+                              Button("Открыть файл проверки JSON") { choosing = true }.disabled(busy)
+                              Text("В списке: \(sample.count)")
+                              Label("Без удаления и выгрузки фото", systemImage: "lock.shield")
+                              Text("Имена помогают найти кандидатов. Содержимое сверяется по SHA-256. Скрытые фото и загрузка из iCloud исключены.")
+                                  .font(.subheadline)
+                          }
+                          Section("Результат") {
+                              if busy { ProgressView() }
+                              Text(status).monospacedDigit().textSelection(.enabled)
+                              Button("Сверить оригиналы") { Task { await run() } }
+                                  .disabled(busy || sample.isEmpty)
+                          }
+                          Text("Тест не проверяет правки и не разрешает очистку. Для разбора достаточно цифр на экране.")
+                              .foregroundStyle(.secondary)
+                      }
+                      .navigationTitle("MI Проверка")
+                      .fileImporter(isPresented: $choosing, allowedContentTypes: [.json]) { result in
+                          sample = []
+                          do {
+                              let url = try result.get()
+                              let scoped = url.startAccessingSecurityScopedResource()
+                              defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                              let data = try Data(contentsOf: url)
+                              guard data.count <= 1000000 else { throw CocoaError(.fileReadCorruptFile) }
+                              let list = try JSONDecoder().decode([Target].self, from: data)
+                              guard (1...500).contains(list.count),
+                                    Set(list.map { $0.sha }).count == list.count,
+                                    list.allSatisfy({ item in
+                                      validHex(item.sha, 64) && validHex(item.tag, 12) &&
+                                      item.size > 0 && (1...5).contains(item.hints.count) &&
+                                      item.hints.allSatisfy { validHex($0, 64) }
+                                    }) else { throw CocoaError(.fileReadCorruptFile) }
+                              sample = list
+                              status = "Список загружен. Сверка выполняется на iPhone."
+                          } catch { status = "Список не загружен. Выбери файл MI_Old31.json." }
+                      }
+                  }
+              }
+
+              @MainActor private func run() async {
+                  guard !busy else { return }
+                  busy = true
+                  defer { busy = false }
+                  let auth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                  guard auth == .authorized else {
+                      status = "Для полного поиска требуется полный доступ к Фото. Проверка не началась."
+                      return
+                  }
+                  status = await Library.scan(sample: sample) { message in status = message }
+              }
+          }
+
+          private func validHex(_ value: String, _ length: Int) -> Bool {
+              value.utf8.count == length && value.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+          }
+
+          END_SWIFT
+          cat > Payload/MIProbe.app/Info.plist <<'END_PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDisplayName</key>
+          	<string>MI Проверка</string>
+          	<key>CFBundleExecutable</key>
+          	<string>MIProbe</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>de.miarchive.probe02</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>MIProbe</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>0.2</string>
+          	<key>CFBundleSupportedPlatforms</key>
+          	<array>
+          		<string>iPhoneOS</string>
+          	</array>
+          	<key>CFBundleVersion</key>
+          	<string>2</string>
+          	<key>LSRequiresIPhoneOS</key>
+          	<true/>
+          	<key>MinimumOSVersion</key>
+          	<string>17.0</string>
+          	<key>NSPhotoLibraryUsageDescription</key>
+          	<string>Проверить оригиналы из архива по SHA-256 на этом iPhone. Без отправки и удаления.</string>
+          	<key>UIDeviceFamily</key>
+          	<array>
+          		<integer>1</integer>
+          	</array>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array>
+          		<string>UIInterfaceOrientationPortrait</string>
+          	</array>
+          </dict>
+          </plist>
+          END_PLIST
+          plutil -lint Payload/MIProbe.app/Info.plist
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -target arm64-apple-ios17.0 -sdk "$sdk" -module-name MIProbe -O Probe.swift -o Payload/MIProbe.app/MIProbe
+          file Payload/MIProbe.app/MIProbe
+          zip -qr MIProbe-unsigned.ipa Payload
+          unzip -tq MIProbe-unsigned.ipa
+          shasum -a 256 MIProbe-unsigned.ipa
+      - name: Save unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: MIProbe-iPhone
+          path: MIProbe-unsigned.ipa
+          retention-days: 3
+          if-no-files-found: error
