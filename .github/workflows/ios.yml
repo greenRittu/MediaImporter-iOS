@@ -24,6 +24,7 @@ jobs:
               let sha: String
               let tag: String
               let size: Int
+              var saved16: Piece? = nil
           }
 
           private func hex(_ digest: SHA256.Digest) -> String {
@@ -73,6 +74,7 @@ jobs:
           }
 
           import SwiftUI
+          import UIKit
           import AVKit
           import UniformTypeIdentifiers
 
@@ -86,11 +88,12 @@ jobs:
               let created: Int
               let items: [Target]
               var title: String? = nil
+              var photoExtras: Bool? = nil
               var archive: String? = nil
               var sendKey: Data? = nil
               var ackKey: Data? = nil
               var endpoint: URL? = nil
-              private enum CodingKeys: String, CodingKey { case version, created, items, title, archive }
+              private enum CodingKeys: String, CodingKey { case version, created, items, title, archive, photoExtras }
               var live: Bool {
                   let age = Date().timeIntervalSince1970 - Double(created)
                   return (version == 4 || version == 5) && age >= -90 && age < 1800
@@ -141,16 +144,17 @@ jobs:
                   guard allow, let parts = t.parts else { return "SHA-256 совпал · просмотр" }
                   guard tagFor(a) == t.tag, safeAsset(a) else { return explain36(a) }
                   if let reason = pairIssue39(a,resources,parts) { return reason }
-                  if parts.contains(where:{ $0.kind == "jpeg" || $0.kind == "aae16" }) && a.mediaType != .video {
+                  if (parts.contains(where:{ $0.kind == "jpeg" }) && a.mediaType != .video) ||
+                     (parts.contains(where:{ $0.kind == "base8" }) && a.mediaType != .image) {
                       return "Дополнения не соответствуют типу оригинала"
                   }
                   let extra = additional37(a,t)
                   guard resources.count == parts.count + 1 + extra.count else { return "Ресурсов iPhone · \(resources.count), ПК · \(parts.count+1)" }
                   for p in parts {
-                      if p.kind == "aae16" || p.kind == "jpeg" {
-                          let raw = p.kind == "jpeg" ? PHAssetResourceType.fullSizePhoto.rawValue : 16
+                      if ["aae16","jpeg","base8"].contains(p.kind) {
+                          let raw = p.kind == "jpeg" ? PHAssetResourceType.fullSizePhoto.rawValue : (p.kind == "base8" ? PHAssetResourceType.adjustmentBasePhoto.rawValue : 16)
                           let pool = resources.filter { $0.type.rawValue == raw }
-                          guard pool.count == 1, let r = pool.first else { return "Изменился дополнительный ресурс" }
+                          guard pool.count == 1, let r = pool.first, kind40(r) == p.kind else { return "Изменился дополнительный ресурс" }
                           let (h,n) = try await read(r,meter)
                           guard h == p.sha, n == p.size else { return "Дополнительная копия отличается" }
                           continue
@@ -193,13 +197,16 @@ jobs:
                   } else if keys.contains(tag) { candidates[tag, default: []].append(a) }
               }
               var results = [Finding]()
-              for (i,t) in batch.items.enumerated() {
+              for (i,originalTarget) in batch.items.enumerated() {
+                  var t = originalTarget
                   if Task.isCancelled { return ([],[:]) }
                   guard let list = candidates[t.tag] else { continue }
                   guard list.count == 1, let a = list.first else { codes[t.tag] = "A"; continue }
                   if a.isFavorite { codes[t.tag] = "B"; continue }
                   await progress("Сверка \(i+1) из \(batch.items.count)  ·  \(amount(t.size))")
+                  t = await matchExisting40(a,t,batch,progress)
                   var reason = await verify(a,t,batch.live,"Сверка \(i+1) из \(batch.items.count)",progress)
+                  if reason == "Можно дополнить архив" && a.mediaType == .image && batch.photoExtras != true { reason = "Обнови ПК до версии 1.39" }
                   if reason == "Можно дополнить архив" && batch.sendKey == nil { reason = "Нужен QR для очистки 1.37" }
                   codes[t.tag] = (reason.isEmpty || reason.hasPrefix("SHA-256")) ? "C" : "B"
                   results.append(Finding(asset:a,target:t,reason:reason))
@@ -446,19 +453,26 @@ jobs:
                   busy = true
                   let todo = extras
                   var completed = 0
+                  var failures = 0
                   var last = ""
-                  for f in todo {
+                  for (i,f) in todo.enumerated() {
+                      if !b.live { last = "Срок QR истёк. Подготовь новый QR."; break }
                       do {
-                          let updated = try await supplement37(f,b) { status = $0 }
+                          let updated = try await supplement37(f,b) { status = "\(i+1) из \(todo.count) · " + $0 }
                           if let idx = results.firstIndex(where:{ $0.id == f.id }) {
                               results[idx] = updated
                               codes[f.target.tag] = "C"
                               completed += 1
+                              failures = 0
                           }
-                      } catch { last = error.localizedDescription }
+                      } catch {
+                          failures += 1
+                          last = error.localizedDescription
+                          if failures >= 3 { last = "Три ошибки подряд. Проверь окно ПК. " + last; break }
+                      }
                   }
                   lockedOnly = false
-                  status = "Дополнено и проверено \(completed) из \(todo.count). Выбор для удаления вручную. " + last
+                  status = "Дополнено \(completed) из \(todo.count). Доступно \(ready.count). Осталось заблокировано \(codes.values.filter { $0 == "B" }.count). " + last
                   busy = false
               }
               private var supplementPanel: some View {
@@ -470,7 +484,7 @@ jobs:
                                   Button("Отмена",role:.cancel) {}
                                   Button("Сохранить на два диска") { Task { await saveParts() } }
                               } message: {
-                                  Text("На компьютер из QR будут отправлены зашифрованные JPEG и/или AAE для \(extras.count) видео. JPEG может содержать личный кадр. Используй только свой ПК. Видео останутся на iPhone.")
+                                  Text("На компьютер из QR будут отправлены зашифрованные JPEG и/или AAE для \(extras.count) объектов. JPEG может содержать исходное изображение до обрезки или ретуши. Используй только свой ПК. Этот шаг ничего не удаляет.")
                               }
                       }
                       if !busy {
@@ -631,6 +645,7 @@ jobs:
               }
               let kinds = (f.target.parts ?? []).map { part -> String in
                   switch part.kind {
+                  case "base8": return "Основа правки [8]"
                   case "jpeg": return "JPEG"
                   case "aae16": return "AAE [16]"
                   case "paired": return "MOV Live Photo"
@@ -693,23 +708,36 @@ jobs:
                   Task { @MainActor in if self.running() { self.progress(text) } }
               }
           }
+          private func kind40(_ r: PHAssetResource) -> String? {
+              let ext = (r.originalFilename as NSString).pathExtension.lowercased()
+              if r.type.rawValue == 16 && ext == "aae" { return "aae16" }
+              guard ext == "jpg" || ext == "jpeg" else { return nil }
+              if r.type == .adjustmentBasePhoto { return "base8" }
+              if r.type == .fullSizePhoto { return "jpeg" }
+              return nil
+          }
           private func additional37(_ a: PHAsset, _ t: Target) -> [PHAssetResource] {
-              guard a.mediaType == .video, safeAsset(a), let p = t.parts else { return [] }
+              guard a.mediaType == .video || a.mediaType == .image, safeAsset(a), let p = t.parts else { return [] }
               let known = Set(p.map { $0.kind })
-              guard known.subtracting(["jpeg","aae16"]) == Set(["adjustment","render"]) else { return [] }
+              let allowed: Set<String> = a.mediaType == .video ? ["jpeg","aae16"] : ["base8","aae16"]
+              guard known.subtracting(allowed) == Set(["adjustment","render"]) else { return [] }
               let all = PHAssetResource.assetResources(for:a)
-              let base: [PHAssetResourceType] = [.video,.adjustmentData,.fullSizeVideo]
+              let base: [PHAssetResourceType] = a.mediaType == .video ? [.video,.adjustmentData,.fullSizeVideo] : [.photo,.adjustmentData,.fullSizePhoto]
               guard base.allSatisfy({ kind in all.filter { $0.type == kind }.count == 1 }) else { return [] }
               let more = all.filter { !base.contains($0.type) }
-              guard (1...2).contains(more.count), Set(more.map { $0.type.rawValue }).count == more.count,
-                    more.allSatisfy({ r in
-                        let ext = (r.originalFilename as NSString).pathExtension.lowercased()
-                        return (r.type == .fullSizePhoto && ["jpg","jpeg"].contains(ext)) ||
-                               (r.type.rawValue == 16 && ext == "aae")
-                    }) else { return [] }
-              let available = Set(more.map { $0.type == .fullSizePhoto ? "jpeg" : "aae16" })
-              guard known.intersection(["jpeg","aae16"]).isSubset(of:available) else { return [] }
-              return more.filter { !known.contains($0.type == .fullSizePhoto ? "jpeg" : "aae16") }
+              let available = Set(more.compactMap { kind40($0) })
+              guard !more.isEmpty, available.count == more.count, available.isSubset(of:allowed),
+                    known.intersection(allowed).isSubset(of:available) else { return [] }
+              return more.filter { !known.contains(kind40($0) ?? "") }
+          }
+          private func matchExisting40(_ a:PHAsset, _ t:Target, _ b:Batch, _ progress:@escaping Progress35) async -> Target {
+              guard b.live, b.photoExtras == true, let saved = t.saved16,
+                    saved.kind == "aae16", saved.size > 0, saved.size <= 16777216, validHex(saved.sha,64),
+                    let resources = t.parts, let r = additional37(a,t).first(where:{ $0.type.rawValue == 16 }) else { return t }
+              let meter = Meter36(saved.size,"Проверяю AAE",progress)
+              defer { meter.finish() }
+              guard let (hash,n) = try? await read(r,meter), n == saved.size, hash == saved.sha else { return t }
+              return Target(parts:resources+[saved],hints:t.hints,sha:t.sha,tag:t.tag,size:t.size)
           }
           private func data37(_ r: PHAssetResource) async throws -> Data {
               let dst = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -756,7 +784,7 @@ jobs:
               let more = additional37(a,f.target)
               guard !more.isEmpty else { throw Issue("Изменился состав правок.") }
               for r in more {
-                  let kind = r.type == .fullSizePhoto ? "jpeg" : "aae16"
+                  guard let kind = kind40(r) else { throw Issue("Неизвестный тип ресурса") }
                   await progress("Сохраняю на оба диска · " + r.originalFilename)
                   let data = try await data37(r)
                   let piece = try await send37(data,b,f.target.tag,kind)
@@ -886,28 +914,56 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.7.1 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.8 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
+          }
+          private struct TextReport40: FileDocument {
+              static var readableContentTypes: [UTType] { [.plainText] }
+              let text: String
+              init(_ text:String) { self.text = text }
+              init(configuration:ReadConfiguration) throws {
+                  guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+                  text = String(decoding:data,as:UTF8.self)
+              }
+              func fileWrapper(configuration:WriteConfiguration) throws -> FileWrapper {
+                  FileWrapper(regularFileWithContents:Data(text.utf8))
+              }
           }
           private struct Summary39: View {
               let text: String
               @Environment(\.dismiss) private var dismiss
+              @State private var export = false
+              @State private var note = ""
               var body: some View {
                   NavigationStack {
-                      ScrollView {
-                          VStack(alignment:.leading,spacing:18) {
-                              Text("Только причины, типы ресурсов и количество. Без фотографий, имён файлов и идентификаторов.")
-                                  .font(.subheadline).foregroundStyle(.secondary)
-                              Text(text).font(.callout.monospaced()).textSelection(.enabled)
-                              ShareLink(item:text) {
-                                  Label("Поделиться текстом",systemImage:"square.and.arrow.up")
-                              }.buttonStyle(.borderedProminent)
-                          }.frame(maxWidth:.infinity,alignment:.leading).padding()
-                      }
+                      VStack(alignment:.leading,spacing:12) {
+                          Button {
+                              UIPasteboard.general.string = text
+                              note = "Скопировано символов · \(text.count)"
+                          } label: {
+                              Label("Скопировать всё",systemImage:"doc.on.doc").frame(maxWidth:.infinity)
+                          }.buttonStyle(.borderedProminent).controlSize(.large)
+                          HStack {
+                              Button("Сохранить TXT") { export = true }
+                              Spacer()
+                              ShareLink(item:text) { Label("Поделиться",systemImage:"square.and.arrow.up") }
+                          }
+                          Text(note.isEmpty ? "Без снимков, имён файлов и идентификаторов." : note).font(.footnote).foregroundStyle(.secondary)
+                          Divider()
+                          ScrollView {
+                              Text(text).font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                          }
+                      }.padding()
                       .navigationTitle("Причины блокировок")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar { Button("Готово") { dismiss() } }
+                      .fileExporter(isPresented:$export,document:TextReport40(text),contentType:.plainText,defaultFilename:"MI-Report") { result in
+                          switch result {
+                          case .success: note = "Файл сохранён"
+                          case .failure: note = "Файл не сохранён. Можно скопировать текст."
+                          }
+                      }
                   }
               }
           }
@@ -963,8 +1019,8 @@ jobs:
                       guard batch.version == 5, batch.live, batch.items.allSatisfy({ row in
                           guard let pieces = row.parts else { return false }
                           let kinds = Set(pieces.map { $0.kind })
-                          let edit = kinds.subtracting(["paired","jpeg","aae16"])
-                          let supplement = kinds.contains("jpeg") || kinds.contains("aae16")
+                          let edit = kinds.subtracting(["paired","jpeg","aae16","base8"])
+                          let supplement = kinds.contains("jpeg") || kinds.contains("aae16") || kinds.contains("base8")
                           if supplement && (parts[0] != "MI7" || kinds.contains("paired") || edit.isEmpty) { return false }
                           return kinds.count == pieces.count && (edit.isEmpty || edit == Set(["render","adjustment"])) &&
                               pieces.allSatisfy({ validHex($0.sha,64) && $0.size > 0 && $0.size < 10000000000000 })
@@ -1057,13 +1113,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.7.1</string>
+          	<string>0.8</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>8</string>
+          	<string>9</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
