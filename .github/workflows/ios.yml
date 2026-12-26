@@ -86,10 +86,11 @@ jobs:
               let created: Int
               let items: [Target]
               var title: String? = nil
+              var archive: String? = nil
               var sendKey: Data? = nil
               var ackKey: Data? = nil
               var endpoint: URL? = nil
-              private enum CodingKeys: String, CodingKey { case version, created, items, title }
+              private enum CodingKeys: String, CodingKey { case version, created, items, title, archive }
               var live: Bool {
                   let age = Date().timeIntervalSince1970 - Double(created)
                   return (version == 4 || version == 5) && age >= -90 && age < 1800
@@ -140,8 +141,11 @@ jobs:
                   let live = a.mediaSubtypes.contains(.photoLive)
                   let paired = parts.contains { $0.kind == "paired" }
                   guard live == paired else { return live ? "Нет копии MOV в списке" : "Пара MOV не подтверждена" }
+                  if parts.contains(where:{ $0.kind == "jpeg" || $0.kind == "aae16" }) && a.mediaType != .video {
+                      return "Дополнения не соответствуют типу оригинала"
+                  }
                   let extra = additional37(a,t)
-                  guard !extra.isEmpty || resources.count == parts.count + 1 else { return "Ресурсов iPhone · \(resources.count), ПК · \(parts.count+1)" }
+                  guard resources.count == parts.count + 1 + extra.count else { return "Ресурсов iPhone · \(resources.count), ПК · \(parts.count+1)" }
                   for p in parts {
                       if p.kind == "aae16" || p.kind == "jpeg" {
                           let raw = p.kind == "jpeg" ? PHAssetResourceType.fullSizePhoto.rawValue : 16
@@ -239,7 +243,18 @@ jobs:
               let remaining = Set((0..<left.count).map { left.object(at:$0).localIdentifier })
               var codes = before
               for f in chosen where !remaining.contains(f.id) { codes[f.target.tag] = "D" }
-              let note = await post36(batch,codes)
+              var saved = true
+              if let archive = batch.archive {
+                  var entries = [String:String]()
+                  for f in chosen where codes[f.target.tag] == "D" {
+                      entries[f.target.tag + f.target.sha] = f.id
+                  }
+                  if !entries.isEmpty {
+                      do { try await Outbox38.shared.update(archive,add:entries,remove:[]) }
+                      catch { saved = false }
+                  }
+              }
+              let note = await post36(batch,codes,stored:saved)
               return "«Фото» приняло запрос на \(ids.count). Осталось видно из выбранных — \(left.count). Проверь «Недавно удалённые»." + note
           }
           struct Picture35: View {
@@ -295,7 +310,7 @@ jobs:
               @State private var camera = false
               @State private var choosing = false
               @State private var busy = false
-              @State private var status = "Сканируй только свой QR в домашней сети. JPEG и AAE передаются только по твоей команде. Оставь окно QR открытым."
+              @State private var status = "Сканируй свой QR в домашней сети. Прошлые подтверждения отправятся на этот ПК. JPEG и AAE передаются только по твоей команде. Оставь окно QR открытым."
               @State private var batch: Batch?
               @State private var codes = [String:String]()
               @State private var results = [Finding]()
@@ -330,6 +345,9 @@ jobs:
                       let full = access == .authorized
                       var current = b
                       if !full && b.live { current = Batch(version:3,created:0,items:b.items) }
+                      status = "Синхронизирую отчёты…"
+                      var synced = ""
+                      if full { synced = await recover38(current) }
                       status = "Поиск в медиатеке…"
                       let output = await scan35(current) { status = $0 }
                       results = output.0
@@ -339,12 +357,21 @@ jobs:
                       let blocked = codes.values.filter { $0 == "B" }.count
                       let ambiguous = codes.values.filter { $0 == "A" }.count
                       status = "В списке \(b.items.count) · совпало \(codes.count-blocked-ambiguous)\nНет среди доступных — \(missing) · заблокировано — \(blocked) · неоднозначно — \(ambiguous)"
+                      status += synced
                       if !full { status += "\nОграниченный доступ. Только просмотр." }
                       else if current.version == 1 || (current.version == 5 && ready.isEmpty && extras.isEmpty) {
                           let note = await post36(current,codes)
                           status += note
                       }
                   } catch { status = "Не удалось открыть список. \(error.localizedDescription)" }
+              }
+              private func finish38() async {
+                  guard !busy,let b = batch else { return }
+                  busy = true
+                  let note = await post36(b,codes)
+                  reset()
+                  status = "Ничего не удалено." + note
+                  busy = false
               }
               private func openCamera() async {
                   guard await AVCaptureDevice.requestAccess(for:.video),
@@ -466,6 +493,11 @@ jobs:
                       if batch == nil && !busy {
                           Button("Открыть JSON для просмотра") { choosing = true }.font(.subheadline)
                       }
+                      if let b = batch, b.version == 5, b.archive != nil, (!ready.isEmpty || !extras.isEmpty) {
+                          Button("Завершить без удаления и отправить отчёт") {
+                              Task { await finish38() }
+                          }.font(.footnote)
+                      }
                       if !results.isEmpty {
                           HStack {
                               if !ready.isEmpty {
@@ -581,13 +613,30 @@ jobs:
                   }
                   return "\(label) [\(r.type.rawValue)] · \(r.originalFilename)"
               }
-              let kinds = (f.target.parts ?? []).map { $0.kind == "jpeg" ? "JPEG" : $0.kind == "aae16" ? "AAE [16]" : $0.kind == "paired" ? "MOV Live Photo" : ($0.kind == "render" ? "готовая версия" : "данные правки") }
+              let kinds = (f.target.parts ?? []).map { part -> String in
+                  switch part.kind {
+                  case "jpeg": return "JPEG"
+                  case "aae16": return "AAE [16]"
+                  case "paired": return "MOV Live Photo"
+                  case "render": return "готовая версия"
+                  default: return "данные правки"
+                  }
+              }
               let expected = f.target.parts == nil ? "Только оригинал" : (["Оригинал"] + kinds).joined(separator:", ")
               return "В списке ПК\n" + expected + "\n\nНа iPhone · \(resources.count)\n" + list.joined(separator:"\n")
           }
-          private func post36(_ b:Batch, _ codes:[String:String]) async -> String {
+          private func post36(_ b:Batch, _ codes:[String:String], stored:Bool = true) async -> String {
               guard let url = b.endpoint else { return "" }
               let body = b.items.map { codes[$0.tag] ?? "M" }.joined()
+              if let archive = b.archive {
+                  let done = b.items.filter { codes[$0.tag] == "D" }.map { $0.tag+$0.sha }
+                  if await deliver38(b,body,recovery:false) {
+                      if !done.isEmpty { try? await Outbox38.shared.update(archive,add:[:],remove:done) }
+                      return "\nОтчёт сохранён на ПК."
+                  }
+                  if !done.isEmpty && stored { return "\nПодтверждения удалений сохранены на iPhone. Сканируй новый QR этого ПК для передачи." }
+                  return "\nОтчёт не доставлен. Повтори QR для просмотра."
+              }
               let config = URLSessionConfiguration.ephemeral
               config.timeoutIntervalForResource = 10
               config.connectionProxyDictionary = [:]
@@ -629,8 +678,9 @@ jobs:
               }
           }
           private func additional37(_ a: PHAsset, _ t: Target) -> [PHAssetResource] {
-              guard a.mediaType == .video, safeAsset(a), let p = t.parts, p.count == 2,
-                    Set(p.map { $0.kind }) == Set(["adjustment","render"]) else { return [] }
+              guard a.mediaType == .video, safeAsset(a), let p = t.parts else { return [] }
+              let known = Set(p.map { $0.kind })
+              guard known.subtracting(["jpeg","aae16"]) == Set(["adjustment","render"]) else { return [] }
               let all = PHAssetResource.assetResources(for:a)
               let base: [PHAssetResourceType] = [.video,.adjustmentData,.fullSizeVideo]
               guard base.allSatisfy({ kind in all.filter { $0.type == kind }.count == 1 }) else { return [] }
@@ -641,7 +691,9 @@ jobs:
                         return (r.type == .fullSizePhoto && ["jpg","jpeg"].contains(ext)) ||
                                (r.type.rawValue == 16 && ext == "aae")
                     }) else { return [] }
-              return more
+              let available = Set(more.map { $0.type == .fullSizePhoto ? "jpeg" : "aae16" })
+              guard known.intersection(["jpeg","aae16"]).isSubset(of:available) else { return [] }
+              return more.filter { !known.contains($0.type == .fullSizePhoto ? "jpeg" : "aae16") }
           }
           private func data37(_ r: PHAssetResource) async throws -> Data {
               let dst = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -714,6 +766,78 @@ jobs:
               }
               return "Видимая медиатека · фото \(photos), видео \(videos)\nИз них Live Photo \(live), избранных \(favorites). Скрытые исключены."
           }
+          private actor Outbox38 {
+              static let shared = Outbox38()
+              private func location(_ archive:String) throws -> URL {
+                  guard validHex(archive,32) else { throw Issue("Неизвестный архив") }
+                  let folder = try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,
+                      appropriateFor:nil,create:true)
+                  return folder.appendingPathComponent("pending-"+archive+".json")
+              }
+              func load(_ archive:String) throws -> [String:String] {
+                  let path = try location(archive)
+                  if !FileManager.default.fileExists(atPath:path.path) { return [:] }
+                  let dict = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:path))
+                  guard dict.keys.allSatisfy({validHex($0,128)}) else { throw Issue("Повреждён журнал") }
+                  return dict
+              }
+              func update(_ archive:String, add:[String:String], remove:[String]) throws {
+                  var dict = try load(archive)
+                  for key in remove { dict.removeValue(forKey:key) }
+                  dict.merge(add) { _,new in new }
+                  let dst = try location(archive)
+                  try JSONEncoder().encode(dict).write(to:dst,options:[.atomic,.completeFileProtection])
+              }
+          }
+          private func deliver38(_ b:Batch, _ payload:String, recovery:Bool) async -> Bool {
+              guard let base = b.endpoint, let secret = b.ackKey else { return false }
+              let key = SymmetricKey(data:secret)
+              let label = recovery ? "recover/" : "report/"
+              let mac = HMAC<SHA256>.authenticationCode(for:Data((label+payload).utf8),using:key)
+              let sig = mac.map { String(format:"%02x",$0) }.joined()
+              let config = URLSessionConfiguration.ephemeral
+              config.timeoutIntervalForResource = 25
+              config.connectionProxyDictionary = [:]
+              let session = URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
+              defer { session.invalidateAndCancel() }
+              var req = URLRequest(url:recovery ? base.appendingPathComponent("recover") : base)
+              req.httpMethod = "POST"
+              req.httpBody = Data((sig+payload).utf8)
+              req.setValue("text/plain",forHTTPHeaderField:"Content-Type")
+              do {
+                  let (proof,reply) = try await session.data(for:req)
+                  guard (reply as? HTTPURLResponse)?.statusCode == 200 else { return false }
+                  return HMAC<SHA256>.isValidAuthenticationCode(proof,authenticating:Data(("ack/"+sig).utf8),using:key)
+              } catch { return false }
+          }
+          private func recover38(_ b:Batch) async -> String {
+              guard let archive = b.archive, b.ackKey != nil else { return "" }
+              do {
+                  let pending = try await Outbox38.shared.load(archive)
+                  guard !pending.isEmpty else { return "" }
+                  let keys = pending.keys.sorted()
+                  var sent = 0, restored = 0
+                  for start in stride(from:0,to:keys.count,by:500) {
+                      guard PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized else { throw Issue("Нет доступа к медиатеке") }
+                      let chunk = Array(keys[start..<min(start+500,keys.count)])
+                      let opts = PHFetchOptions()
+                      opts.includeHiddenAssets = true
+                      opts.includeAllBurstAssets = true
+                      let list = PHAsset.fetchAssets(withLocalIdentifiers:chunk.compactMap { pending[$0] },options:opts)
+                      let current = Set((0..<list.count).map { list.object(at:$0).localIdentifier })
+                      var payload = ""
+                      for key in chunk {
+                          guard let id = pending[key] else { throw Issue("Запись недоступна") }
+                          if current.contains(id) { payload += key+"C"; restored += 1 }
+                          else { payload += key+"D" }
+                      }
+                      guard await deliver38(b,payload,recovery:true) else { throw Issue("Нет подтверждения") }
+                      try await Outbox38.shared.update(archive,add:[:],remove:chunk)
+                      sent += chunk.count
+                  }
+                  return "\nПрошлый отчёт передан · \(sent). Снова доступны · \(restored)."
+              } catch { return "\nНе все прошлые отчёты переданы. Повтор при следующем QR этого ПК." }
+          }
 
           import VisionKit
           import Vision
@@ -730,7 +854,7 @@ jobs:
 
           private func receive(_ code: String) async throws -> Batch {
               let parts = code.components(separatedBy: "|")
-              guard ((parts.count == 3 && ["MI3","MI4","MI5"].contains(parts[0])) || (parts.count == 5 && parts[0] == "MI6")), validHex(parts[2], 64),
+              guard ((parts.count == 3 && ["MI3","MI4","MI5"].contains(parts[0])) || (parts.count == 5 && (parts[0] == "MI6" || parts[0] == "MI7"))), validHex(parts[2], 64),
                     let url = URL(string: parts[1]), let host = url.host, let port = url.port,
                     (1024...65535).contains(port),
                     parts[1] == "http://\(host):\(port)\(url.path)",
@@ -757,7 +881,7 @@ jobs:
               }
               guard hex(SHA256.hash(data: data)) == parts[2] else { throw URLError(.cannotDecodeContentData) }
               var batch: Batch
-              if parts[0] == "MI5" || parts[0] == "MI6" {
+              if parts[0] == "MI5" || (parts[0] == "MI6" || parts[0] == "MI7") {
                   batch = try JSONDecoder().decode(Batch.self,from:data)
                   guard (batch.title?.utf8.count ?? 0) <= 4096 else { throw URLError(.cannotParseResponse) }
                   if batch.version == 1 {
@@ -766,13 +890,18 @@ jobs:
                       guard batch.version == 5, batch.live, batch.items.allSatisfy({ row in
                           guard let pieces = row.parts else { return false }
                           let kinds = Set(pieces.map { $0.kind })
-                          let edit = kinds.subtracting(["paired"])
+                          let edit = kinds.subtracting(["paired","jpeg","aae16"])
+                          let supplement = kinds.contains("jpeg") || kinds.contains("aae16")
+                          if supplement && (parts[0] != "MI7" || kinds.contains("paired") || edit.isEmpty) { return false }
                           return kinds.count == pieces.count && (edit.isEmpty || edit == Set(["render","adjustment"])) &&
                               pieces.allSatisfy({ validHex($0.sha,64) && $0.size > 0 && $0.size < 10000000000000 })
                       }) else { throw Issue("Код просрочен или состав неполный. Подготовь новый QR.") }
                   }
-                  if parts[0] == "MI6" {
-                      guard batch.version == 5, let key = Data(base64Encoded:parts[3]), key.count == 32,
+                  if (parts[0] == "MI6" || parts[0] == "MI7") {
+                      if parts[0] == "MI7" {
+                          guard let archive = batch.archive, validHex(archive,32) else { throw URLError(.cannotParseResponse) }
+                      } else if batch.version != 5 { throw URLError(.cannotParseResponse) }
+                      guard let key = Data(base64Encoded:parts[3]), key.count == 32,
                             let ack = Data(base64Encoded:parts[4]), ack.count == 32 else { throw URLError(.cannotParseResponse) }
                       batch.sendKey = key
                       batch.ackKey = ack
@@ -791,6 +920,7 @@ jobs:
                   guard list.allSatisfy({ $0.parts == nil }) else { throw URLError(.cannotParseResponse) }
                   batch = Batch(version:3,created:0,items:list)
               }
+              if parts[0] != "MI7" { batch.archive = nil }
               let rows = batch.items
               guard (1...10000).contains(rows.count),
                     Set(rows.map { $0.tag }).count == rows.count,
@@ -824,7 +954,7 @@ jobs:
                   func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
                       guard !sent else { return }
                       for item in addedItems {
-                          if case .barcode(let barcode) = item, let text = barcode.payloadStringValue, (text.hasPrefix("MI3|") || text.hasPrefix("MI4|") || text.hasPrefix("MI5|") || text.hasPrefix("MI6|")) {
+                          if case .barcode(let barcode) = item, let text = barcode.payloadStringValue, (text.hasPrefix("MI3|") || text.hasPrefix("MI4|") || text.hasPrefix("MI5|") || text.hasPrefix("MI6|") || text.hasPrefix("MI7|")) {
                               sent = true
                               scanner.stopScanning()
                               finish(text)
@@ -854,13 +984,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.6</string>
+          	<string>0.7</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>6</string>
+          	<string>7</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
