@@ -118,7 +118,9 @@ jobs:
               var video: Bool { asset.mediaType == .video }
               var detail: String {
                   if !ready { return reason }
-                  if asset.mediaSubtypes.contains(.photoLive) { return "Live Photo проверено" }
+                  if target.parts?.contains(where:{ $0.kind == "paired" }) == true {
+                      return asset.mediaSubtypes.contains(.photoLive) ? "Live Photo проверено" : "Фото и MOV проверены"
+                  }
                   return target.parts?.isEmpty == true ? "Оригинал проверен" : "Оригинал и правки проверены"
               }
           }
@@ -138,9 +140,7 @@ jobs:
                   guard sha == t.sha, size == t.size else { return "Оригинал отличается" }
                   guard allow, let parts = t.parts else { return "SHA-256 совпал · просмотр" }
                   guard tagFor(a) == t.tag, safeAsset(a) else { return explain36(a) }
-                  let live = a.mediaSubtypes.contains(.photoLive)
-                  let paired = parts.contains { $0.kind == "paired" }
-                  guard live == paired else { return live ? "Нет копии MOV в списке" : "Пара MOV не подтверждена" }
+                  if let reason = pairIssue39(a,resources,parts) { return reason }
                   if parts.contains(where:{ $0.kind == "jpeg" || $0.kind == "aae16" }) && a.mediaType != .video {
                       return "Дополнения не соответствуют типу оригинала"
                   }
@@ -155,8 +155,13 @@ jobs:
                           guard h == p.sha, n == p.size else { return "Дополнительная копия отличается" }
                           continue
                       }
-                      let type: PHAssetResourceType = p.kind == "paired" ? .pairedVideo : p.kind == "adjustment" ? .adjustmentData :
-                          (a.mediaType == .video ? .fullSizeVideo : .fullSizePhoto)
+                      let type: PHAssetResourceType
+                      switch p.kind {
+                      case "paired": type = .pairedVideo
+                      case "adjustment": type = .adjustmentData
+                      case "render": type = a.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
+                      default: return "Неизвестный тип компонента"
+                      }
                       let found = resources.filter { $0.type == type }
                       guard found.count == 1, let r = found.first else { return "Другой тип правки" }
                       let (h, n) = try await read(r,meter)
@@ -421,13 +426,15 @@ jobs:
                               }
                           }
                       HStack(spacing:3) {
-                          if f.asset.mediaSubtypes.contains(.photoLive) { Image(systemName:"livephoto") }
+                          if f.asset.mediaSubtypes.contains(.photoLive) || f.target.parts?.contains(where:{ $0.kind == "paired" }) == true { Image(systemName:"livephoto") }
                           if f.target.parts?.contains(where:{ $0.kind == "render" }) == true { Image(systemName:"pencil") }
                           Text(amount(f.bytes))
                       }.font(.caption.bold())
                       Text(f.detail).font(.caption2).foregroundStyle(f.ready ? Color.teal : Color.secondary)
                   }
               }
+              @State private var showSummary39 = false
+              @State private var summaryText39 = ""
               @State private var askSave = false
               @State private var inventory = ""
               private var extras: [Finding] {
@@ -490,6 +497,14 @@ jobs:
                       }
                       Text(status).font(.subheadline).foregroundStyle(.secondary)
                       supplementPanel
+                      if let b = batch, b.version == 5, !busy, codes.values.contains("B") || codes.values.contains("A") {
+                          Button {
+                              summaryText39 = report39(results,codes,b.items.count)
+                              showSummary39 = true
+                          } label: {
+                              Label("Причины блокировок",systemImage:"list.bullet.clipboard")
+                          }.font(.subheadline)
+                      }
                       if batch == nil && !busy {
                           Button("Открыть JSON для просмотра") { choosing = true }.font(.subheadline)
                       }
@@ -560,6 +575,7 @@ jobs:
                               }
                           }.preferredColorScheme(.dark)
                       }
+                      .sheet(isPresented:$showSummary39) { Summary39(text:summaryText39) }
                       .sheet(isPresented:$camera) {
                           NavigationStack {
                               Camera33 { code in
@@ -838,6 +854,63 @@ jobs:
                   return "\nПрошлый отчёт передан · \(sent). Снова доступны · \(restored)."
               } catch { return "\nНе все прошлые отчёты переданы. Повтор при следующем QR этого ПК." }
           }
+          private func pairIssue39(_ a: PHAsset, _ resources: [PHAssetResource], _ parts: [Piece]) -> String? {
+              let count = resources.filter { $0.type == .pairedVideo }.count
+              let expected = parts.filter { $0.kind == "paired" }.count
+              let flagged = a.mediaSubtypes.contains(.photoLive)
+              if count == 0 && expected == 0 && !flagged { return nil }
+              guard a.mediaType == .image, resources.filter({ $0.type == .photo }).count == 1 else {
+                  return "Необычный тип пары"
+              }
+              guard count <= 1, expected <= 1 else { return "Несколько связанных видео" }
+              guard expected == 1 else { return "Нет копии MOV в списке ПК" }
+              guard count == 1 else { return "На iPhone не найден ресурс MOV [9]" }
+              return nil
+          }
+          private func report39(_ findings: [Finding], _ states:[String:String], _ total:Int) -> String {
+              var groups = [String:Int]()
+              var listed = 0
+              for f in findings where states[f.target.tag] == "B" {
+                  let r = PHAssetResource.assetResources(for:f.asset)
+                  let types = r.map { $0.type.rawValue }.sorted().map { String($0) }.joined(separator:",")
+                  let kinds = (f.target.parts ?? []).map { $0.kind }.sorted().joined(separator:",")
+                  let mode = f.asset.mediaType == .video ? "видео" : "фото"
+                  let live = f.asset.mediaSubtypes.contains(.photoLive) ? "да" : "нет"
+                  let extras = kinds.isEmpty ? "" : "," + kinds
+                  let key = "\(f.reason)\n\(mode) · Live \(live) · iPhone [\(types)] · ПК [original\(extras)]"
+                  groups[key,default:0] += 1
+                  listed += 1
+              }
+              let protectedCount = states.values.filter { $0 == "B" }.count - listed
+              if protectedCount > 0 { groups["Избранное · пропущено до сверки"] = protectedCount }
+              let ambiguous = states.values.filter { $0 == "A" }.count
+              if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
+              let missing = total - states.count
+              var lines = ["MI 0.7.1 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
+              return lines.joined(separator:"\n\n")
+          }
+          private struct Summary39: View {
+              let text: String
+              @Environment(\.dismiss) private var dismiss
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(alignment:.leading,spacing:18) {
+                              Text("Только причины, типы ресурсов и количество. Без фотографий, имён файлов и идентификаторов.")
+                                  .font(.subheadline).foregroundStyle(.secondary)
+                              Text(text).font(.callout.monospaced()).textSelection(.enabled)
+                              ShareLink(item:text) {
+                                  Label("Поделиться текстом",systemImage:"square.and.arrow.up")
+                              }.buttonStyle(.borderedProminent)
+                          }.frame(maxWidth:.infinity,alignment:.leading).padding()
+                      }
+                      .navigationTitle("Причины блокировок")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar { Button("Готово") { dismiss() } }
+                  }
+              }
+          }
 
           import VisionKit
           import Vision
@@ -984,13 +1057,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.7</string>
+          	<string>0.7.1</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>7</string>
+          	<string>8</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
