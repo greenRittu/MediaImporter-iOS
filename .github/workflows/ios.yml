@@ -86,6 +86,8 @@ jobs:
               let created: Int
               let items: [Target]
               var title: String? = nil
+              var sendKey: Data? = nil
+              var ackKey: Data? = nil
               var endpoint: URL? = nil
               private enum CodingKeys: String, CodingKey { case version, created, items, title }
               var live: Bool {
@@ -138,8 +140,17 @@ jobs:
                   let live = a.mediaSubtypes.contains(.photoLive)
                   let paired = parts.contains { $0.kind == "paired" }
                   guard live == paired else { return live ? "Нет копии MOV в списке" : "Пара MOV не подтверждена" }
-                  guard resources.count == parts.count + 1 else { return "Ресурсов iPhone · \(resources.count), ПК · \(parts.count+1)" }
+                  let extra = additional37(a,t)
+                  guard !extra.isEmpty || resources.count == parts.count + 1 else { return "Ресурсов iPhone · \(resources.count), ПК · \(parts.count+1)" }
                   for p in parts {
+                      if p.kind == "aae16" || p.kind == "jpeg" {
+                          let raw = p.kind == "jpeg" ? PHAssetResourceType.fullSizePhoto.rawValue : 16
+                          let pool = resources.filter { $0.type.rawValue == raw }
+                          guard pool.count == 1, let r = pool.first else { return "Изменился дополнительный ресурс" }
+                          let (h,n) = try await read(r,meter)
+                          guard h == p.sha, n == p.size else { return "Дополнительная копия отличается" }
+                          continue
+                      }
                       let type: PHAssetResourceType = p.kind == "paired" ? .pairedVideo : p.kind == "adjustment" ? .adjustmentData :
                           (a.mediaType == .video ? .fullSizeVideo : .fullSizePhoto)
                       let found = resources.filter { $0.type == type }
@@ -150,7 +161,7 @@ jobs:
                           return p.kind == "render" ? "Правка отличается" : "Метаданные правки отличаются"
                       }
                   }
-                  return ""
+                  return extra.isEmpty ? "" : "Можно дополнить архив"
               } catch { return "Нет локальных данных или ошибка чтения" }
           }
           private typealias Progress35 = @MainActor (String) -> Void
@@ -179,7 +190,8 @@ jobs:
                   guard list.count == 1, let a = list.first else { codes[t.tag] = "A"; continue }
                   if a.isFavorite { codes[t.tag] = "B"; continue }
                   await progress("Сверка \(i+1) из \(batch.items.count)  ·  \(amount(t.size))")
-                  let reason = await verify(a,t,batch.live,"Сверка \(i+1) из \(batch.items.count)",progress)
+                  var reason = await verify(a,t,batch.live,"Сверка \(i+1) из \(batch.items.count)",progress)
+                  if reason == "Можно дополнить архив" && batch.sendKey == nil { reason = "Нужен QR для очистки 1.37" }
                   codes[t.tag] = (reason.isEmpty || reason.hasPrefix("SHA-256")) ? "C" : "B"
                   results.append(Finding(asset:a,target:t,reason:reason))
               }
@@ -283,7 +295,7 @@ jobs:
               @State private var camera = false
               @State private var choosing = false
               @State private var busy = false
-              @State private var status = "Сканируй только свой QR в домашней сети. На ПК вернутся статусы без фото и имён. Оставь окно QR открытым."
+              @State private var status = "Сканируй только свой QR в домашней сети. JPEG и AAE передаются только по твоей команде. Оставь окно QR открытым."
               @State private var batch: Batch?
               @State private var codes = [String:String]()
               @State private var results = [Finding]()
@@ -328,7 +340,7 @@ jobs:
                       let ambiguous = codes.values.filter { $0 == "A" }.count
                       status = "В списке \(b.items.count) · совпало \(codes.count-blocked-ambiguous)\nНет среди доступных — \(missing) · заблокировано — \(blocked) · неоднозначно — \(ambiguous)"
                       if !full { status += "\nОграниченный доступ. Только просмотр." }
-                      else if current.version == 1 || (current.version == 5 && ready.isEmpty) {
+                      else if current.version == 1 || (current.version == 5 && ready.isEmpty && extras.isEmpty) {
                           let note = await post36(current,codes)
                           status += note
                       }
@@ -345,10 +357,14 @@ jobs:
               private func removeSelection() async {
                   guard !busy, let b = batch, !picked.isEmpty else { return }
                   busy = true
+                  inventory = ""
                   let rows = selected
                   let before = codes
                   reset()
-                  do { status = try await erase35(b,rows,before) { status = $0 } }
+                  do {
+                      status = try await erase35(b,rows,before) { status = $0 }
+                      inventory = await remaining37()
+                  }
                   catch { status = "Удаление не подтверждено. \(error.localizedDescription)" }
                   busy = false
               }
@@ -385,6 +401,56 @@ jobs:
                       Text(f.detail).font(.caption2).foregroundStyle(f.ready ? Color.teal : Color.secondary)
                   }
               }
+              @State private var askSave = false
+              @State private var inventory = ""
+              private var extras: [Finding] {
+                  guard batch?.sendKey != nil else { return [] }
+                  return results.filter { $0.reason == "Можно дополнить архив" }
+              }
+              private func saveParts() async {
+                  guard !busy,let b = batch, b.live else { status = "Подготовь свежий QR для очистки."; return }
+                  busy = true
+                  let todo = extras
+                  var completed = 0
+                  var last = ""
+                  for f in todo {
+                      do {
+                          let updated = try await supplement37(f,b) { status = $0 }
+                          if let idx = results.firstIndex(where:{ $0.id == f.id }) {
+                              results[idx] = updated
+                              codes[f.target.tag] = "C"
+                              completed += 1
+                          }
+                      } catch { last = error.localizedDescription }
+                  }
+                  lockedOnly = false
+                  status = "Дополнено и проверено \(completed) из \(todo.count). Выбор для удаления вручную. " + last
+                  busy = false
+              }
+              private var supplementPanel: some View {
+                  VStack(alignment:.leading,spacing:9) {
+                      if !extras.isEmpty {
+                          Button("Дополнить архив · \(extras.count)") { askSave = true }
+                              .buttonStyle(.borderedProminent)
+                              .alert("Записать дополнительные файлы на ПК?",isPresented:$askSave) {
+                                  Button("Отмена",role:.cancel) {}
+                                  Button("Сохранить на два диска") { Task { await saveParts() } }
+                              } message: {
+                                  Text("На компьютер из QR будут отправлены зашифрованные JPEG и/или AAE для \(extras.count) видео. JPEG может содержать личный кадр. Используй только свой ПК. Видео останутся на iPhone.")
+                              }
+                      }
+                      if !busy {
+                          Button("Сколько осталось на iPhone?") {
+                              Task {
+                                  let access = await PHPhotoLibrary.requestAuthorization(for:.readWrite)
+                                  if access == .authorized { inventory = await remaining37() }
+                                  else { inventory = "Для общего подсчёта нужен полный доступ к «Фото»." }
+                              }
+                          }.font(.subheadline)
+                      }
+                      if !inventory.isEmpty { Text(inventory).font(.footnote).foregroundStyle(.secondary) }
+                  }
+              }
               private var header: some View {
                   VStack(alignment:.leading,spacing:12) {
                       Button { Task { await openCamera() } } label: {
@@ -396,6 +462,7 @@ jobs:
                           Text((b.version == 4 || b.version == 5) ? "Очистка · доступно \(ready.count)" : "Только просмотр").font(.headline)
                       }
                       Text(status).font(.subheadline).foregroundStyle(.secondary)
+                      supplementPanel
                       if batch == nil && !busy {
                           Button("Открыть JSON для просмотра") { choosing = true }.font(.subheadline)
                       }
@@ -510,11 +577,11 @@ jobs:
                   case .adjustmentBasePhoto, .adjustmentBaseVideo: label = "Основа правки"
                   case .fullSizePairedVideo: label = "Правка Live Photo"
                   case .adjustmentBasePairedVideo: label = "Основа Live Photo"
-                  default: label = "Ресурс"
+                  default: label = r.type.rawValue == 16 ? "Доп. ресурс" : "Ресурс"
                   }
                   return "\(label) [\(r.type.rawValue)] · \(r.originalFilename)"
               }
-              let kinds = (f.target.parts ?? []).map { $0.kind == "paired" ? "MOV Live Photo" : ($0.kind == "render" ? "готовая версия" : "данные правки") }
+              let kinds = (f.target.parts ?? []).map { $0.kind == "jpeg" ? "JPEG" : $0.kind == "aae16" ? "AAE [16]" : $0.kind == "paired" ? "MOV Live Photo" : ($0.kind == "render" ? "готовая версия" : "данные правки") }
               let expected = f.target.parts == nil ? "Только оригинал" : (["Оригинал"] + kinds).joined(separator:", ")
               return "В списке ПК\n" + expected + "\n\nНа iPhone · \(resources.count)\n" + list.joined(separator:"\n")
           }
@@ -561,6 +628,92 @@ jobs:
                   Task { @MainActor in if self.running() { self.progress(text) } }
               }
           }
+          private func additional37(_ a: PHAsset, _ t: Target) -> [PHAssetResource] {
+              guard a.mediaType == .video, safeAsset(a), let p = t.parts, p.count == 2,
+                    Set(p.map { $0.kind }) == Set(["adjustment","render"]) else { return [] }
+              let all = PHAssetResource.assetResources(for:a)
+              let base: [PHAssetResourceType] = [.video,.adjustmentData,.fullSizeVideo]
+              guard base.allSatisfy({ kind in all.filter { $0.type == kind }.count == 1 }) else { return [] }
+              let more = all.filter { !base.contains($0.type) }
+              guard (1...2).contains(more.count), Set(more.map { $0.type.rawValue }).count == more.count,
+                    more.allSatisfy({ r in
+                        let ext = (r.originalFilename as NSString).pathExtension.lowercased()
+                        return (r.type == .fullSizePhoto && ["jpg","jpeg"].contains(ext)) ||
+                               (r.type.rawValue == 16 && ext == "aae")
+                    }) else { return [] }
+              return more
+          }
+          private func data37(_ r: PHAssetResource) async throws -> Data {
+              let dst = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+              defer { try? FileManager.default.removeItem(at:dst) }
+              let o = PHAssetResourceRequestOptions()
+              o.isNetworkAccessAllowed = false
+              try await withCheckedThrowingContinuation { (c:CheckedContinuation<Void,Error>) in
+                  PHAssetResourceManager.default().writeData(for:r,toFile:dst,options:o) { error in
+                      if let error { c.resume(throwing:error) } else { c.resume() }
+                  }
+              }
+              let n = try dst.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+              guard (1...16777216).contains(n) else { throw Issue("Размер дополнительного файла вне лимита 16 МБ.") }
+              return try Data(contentsOf:dst)
+          }
+          private func send37(_ data:Data, _ b:Batch, _ id:String, _ kind:String) async throws -> Piece {
+              guard let url = b.endpoint, let k = b.sendKey, let auth = b.ackKey, b.live else {
+                  throw Issue("Нужен новый QR для очистки.")
+              }
+              let hash = hex(SHA256.hash(data:data))
+              let label = id + "/" + kind + "/" + hash
+              let box = try AES.GCM.seal(data,using:SymmetricKey(data:k),authenticating:Data(label.utf8))
+              guard let bytes = box.combined else { throw Issue("Ошибка шифрования") }
+              var req = URLRequest(url:url.appendingPathComponent(id).appendingPathComponent(kind).appendingPathComponent(hash))
+              req.httpMethod = "POST"
+              req.httpBody = bytes
+              req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+              let config = URLSessionConfiguration.ephemeral
+              config.timeoutIntervalForResource = 60
+              config.connectionProxyDictionary = [:]
+              let session = URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
+              defer { session.invalidateAndCancel() }
+              let (proof,reply) = try await session.data(for:req)
+              guard (reply as? HTTPURLResponse)?.statusCode == 200,
+                    HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating:Data(("saved/"+label).utf8), using:SymmetricKey(data:auth))
+              else { throw Issue("ПК не подтвердил обе копии. Проверь окно QR.") }
+              return Piece(kind:kind,size:data.count,sha:hash)
+          }
+          private func supplement37(_ f:Finding, _ b:Batch, _ progress:@escaping Progress35) async throws -> Finding {
+              guard b.live, PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized,
+                    let a = PHAsset.fetchAssets(withLocalIdentifiers:[f.id],options:nil).firstObject,
+                    a.modificationDate == f.asset.modificationDate, tagFor(a) == f.target.tag,
+                    var parts = f.target.parts else { throw Issue("Нужна новая проверка.") }
+              let more = additional37(a,f.target)
+              guard !more.isEmpty else { throw Issue("Изменился состав правок.") }
+              for r in more {
+                  let kind = r.type == .fullSizePhoto ? "jpeg" : "aae16"
+                  await progress("Сохраняю на оба диска · " + r.originalFilename)
+                  let data = try await data37(r)
+                  let piece = try await send37(data,b,f.target.tag,kind)
+                  parts.append(piece)
+              }
+              let t = Target(parts:parts,hints:f.target.hints,sha:f.target.sha,tag:f.target.tag,size:f.target.size)
+              let problem = await verify(a,t,b.live,"Проверяю все ресурсы",progress)
+              guard problem.isEmpty, b.live else { throw Issue(problem.isEmpty ? "QR устарел" : problem) }
+              return Finding(asset:a,target:t,reason:"")
+          }
+          private func remaining37() async -> String {
+              let options = PHFetchOptions()
+              options.includeHiddenAssets = false
+              options.includeAllBurstAssets = true
+              let all = PHAsset.fetchAssets(with:options)
+              var photos = 0, videos = 0, favorites = 0, live = 0
+              for i in 0..<all.count {
+                  let a = all.object(at:i)
+                  if a.isFavorite { favorites += 1 }
+                  if a.mediaType == .image { photos += 1 }
+                  if a.mediaType == .video { videos += 1 }
+                  if a.mediaSubtypes.contains(.photoLive) { live += 1 }
+              }
+              return "Видимая медиатека · фото \(photos), видео \(videos)\nИз них Live Photo \(live), избранных \(favorites). Скрытые исключены."
+          }
 
           import VisionKit
           import Vision
@@ -577,7 +730,7 @@ jobs:
 
           private func receive(_ code: String) async throws -> Batch {
               let parts = code.components(separatedBy: "|")
-              guard parts.count == 3, ["MI3","MI4","MI5"].contains(parts[0]), validHex(parts[2], 64),
+              guard ((parts.count == 3 && ["MI3","MI4","MI5"].contains(parts[0])) || (parts.count == 5 && parts[0] == "MI6")), validHex(parts[2], 64),
                     let url = URL(string: parts[1]), let host = url.host, let port = url.port,
                     (1024...65535).contains(port),
                     parts[1] == "http://\(host):\(port)\(url.path)",
@@ -604,7 +757,7 @@ jobs:
               }
               guard hex(SHA256.hash(data: data)) == parts[2] else { throw URLError(.cannotDecodeContentData) }
               var batch: Batch
-              if parts[0] == "MI5" {
+              if parts[0] == "MI5" || parts[0] == "MI6" {
                   batch = try JSONDecoder().decode(Batch.self,from:data)
                   guard (batch.title?.utf8.count ?? 0) <= 4096 else { throw URLError(.cannotParseResponse) }
                   if batch.version == 1 {
@@ -617,6 +770,12 @@ jobs:
                           return kinds.count == pieces.count && (edit.isEmpty || edit == Set(["render","adjustment"])) &&
                               pieces.allSatisfy({ validHex($0.sha,64) && $0.size > 0 && $0.size < 10000000000000 })
                       }) else { throw Issue("Код просрочен или состав неполный. Подготовь новый QR.") }
+                  }
+                  if parts[0] == "MI6" {
+                      guard batch.version == 5, let key = Data(base64Encoded:parts[3]), key.count == 32,
+                            let ack = Data(base64Encoded:parts[4]), ack.count == 32 else { throw URLError(.cannotParseResponse) }
+                      batch.sendKey = key
+                      batch.ackKey = ack
                   }
                   batch.endpoint = url
               } else if parts[0] == "MI4" {
@@ -665,7 +824,7 @@ jobs:
                   func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
                       guard !sent else { return }
                       for item in addedItems {
-                          if case .barcode(let barcode) = item, let text = barcode.payloadStringValue, (text.hasPrefix("MI3|") || text.hasPrefix("MI4|") || text.hasPrefix("MI5|")) {
+                          if case .barcode(let barcode) = item, let text = barcode.payloadStringValue, (text.hasPrefix("MI3|") || text.hasPrefix("MI4|") || text.hasPrefix("MI5|") || text.hasPrefix("MI6|")) {
                               sent = true
                               scanner.stopScanning()
                               finish(text)
@@ -695,13 +854,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.5</string>
+          	<string>0.6</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>5</string>
+          	<string>6</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
@@ -732,7 +891,7 @@ jobs:
           	<key>NSCameraUsageDescription</key>
           	<string>Сканирование QR с компьютера для проверки архива.</string>
           	<key>NSLocalNetworkUsageDescription</key>
-          	<string>Получение списка с ПК и возврат статусов проверки и удаления в локальной сети.</string>
+          	<string>Сверка с ПК, отправка статусов и сохранение дополнительных JPEG и AAE по запросу.</string>
           	<key>NSPhotoLibraryUsageDescription</key>
           	<string>Сверка с архивом, просмотр и удаление выбранных фото и видео после подтверждения.</string>
           	<key>UIDeviceFamily</key>
