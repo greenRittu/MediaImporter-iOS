@@ -89,11 +89,12 @@ jobs:
               let items: [Target]
               var title: String? = nil
               var photoExtras: Bool? = nil
+              var diagnostics: Bool? = nil
               var archive: String? = nil
               var sendKey: Data? = nil
               var ackKey: Data? = nil
               var endpoint: URL? = nil
-              private enum CodingKeys: String, CodingKey { case version, created, items, title, archive, photoExtras }
+              private enum CodingKeys: String, CodingKey { case version, created, items, title, archive, photoExtras, diagnostics }
               var live: Bool {
                   let age = Date().timeIntervalSince1970 - Double(created)
                   return (version == 4 || version == 5) && age >= -90 && age < 1800
@@ -139,14 +140,25 @@ jobs:
               let ids = Set(rows.map { $0.id })
               guard members.count > 0, ids.count == rows.count else { return "Состав серии не подтверждён" }
               var seen = Set<String>()
+              var outside = [String]()
               for i in 0..<members.count {
                   let a = members.object(at:i)
                   guard a.burstIdentifier == key, seen.insert(a.localIdentifier).inserted else {
                       return "Состав серии изменился"
                   }
                   if a.isHidden || a.isFavorite { return "В серии есть защищённые кадры" }
+                  if !ids.contains(a.localIdentifier), outside.count < 12,
+                     let r = PHAssetResource.assetResources(for:a).first(where:{ $0.type == .photo }) {
+                      let name = String(r.originalFilename.prefix(100)).components(separatedBy:.controlCharacters).joined()
+                      outside.append(name)
+                  }
               }
-              guard seen == ids else { return "Серия · в списке \(seen.intersection(ids).count) из \(seen.count) кадров" }
+              guard seen == ids else {
+                  let n = seen.intersection(ids).count
+                  let more = seen.count - n > outside.count ? " …" : ""
+                  let extra = outside.isEmpty ? "" : " · вне сверки: " + outside.sorted().joined(separator:", ") + more
+                  return "Серия · в списке \(n) из \(seen.count) кадров" + extra
+              }
               guard rows.allSatisfy({ $0.ready }) else { return "Серия · есть непроверенные кадры" }
               return nil
           }
@@ -426,6 +438,12 @@ jobs:
                       let groups = burstGroups(ready)
                       if !groups.isEmpty { status += "\nПроверено серий · \(groups.count). Выбор серии целиком." }
                       status += synced
+                      if full && current.diagnostics == true && (blocked > 0 || ambiguous > 0) {
+                          let text = report39(results,codes,current.items.count)
+                          var sent = await sendDiagnostics(current,text)
+                          if !sent { sent = await sendDiagnostics(current,text) }
+                          status += sent ? "\nПричины сохранены на ПК." : "\nПричины не доставлены. Повтори проверку с новым QR."
+                      }
                       if !full { status += "\nОграниченный доступ. Только просмотр." }
                       else if current.version == 1 || (current.version == 5 && ready.isEmpty && extras.isEmpty) {
                           let note = await post36(current,codes)
@@ -808,6 +826,30 @@ jobs:
               guard (1...16777216).contains(n) else { throw Issue("Размер дополнительного файла вне лимита 16 МБ.") }
               return try Data(contentsOf:dst)
           }
+          private func sendDiagnostics(_ b:Batch, _ report:String) async -> Bool {
+              let data = Data(report.utf8)
+              guard data.count <= 1048576, let url = b.endpoint, let k = b.sendKey, let auth = b.ackKey else { return false }
+              do {
+                  let hash = hex(SHA256.hash(data:data))
+                  let label = "diagnostics/" + hash
+                  let box = try AES.GCM.seal(data,using:SymmetricKey(data:k),authenticating:Data(label.utf8))
+                  guard let bytes = box.combined else { return false }
+                  var req = URLRequest(url:url.appendingPathComponent("diagnostics").appendingPathComponent(hash))
+                  req.httpMethod = "POST"
+                  req.httpBody = bytes
+                  req.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+                  let config = URLSessionConfiguration.ephemeral
+                  config.timeoutIntervalForResource = 8
+                  config.connectionProxyDictionary = [:]
+                  let session = URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
+                  defer { session.invalidateAndCancel() }
+                  let (proof,reply) = try await session.data(for:req)
+                  guard (reply as? HTTPURLResponse)?.statusCode == 200,
+                        HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating:Data(("saved/"+label).utf8), using:SymmetricKey(data:auth))
+                  else { return false }
+                  return true
+              } catch { return false }
+          }
           private func send37(_ data:Data, _ b:Batch, _ id:String, _ kind:String) async throws -> Piece {
               guard let url = b.endpoint, let k = b.sendKey, let auth = b.ackKey, b.live else {
                   throw Issue("Нужен новый QR для очистки.")
@@ -969,7 +1011,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.9 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.10 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1168,13 +1210,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.9</string>
+          	<string>0.10</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>10</string>
+          	<string>11</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
