@@ -121,15 +121,45 @@ jobs:
               var video: Bool { asset.mediaType == .video }
               var detail: String {
                   if !ready { return reason }
+                  if asset.burstIdentifier != nil { return "Серия проверена · выбор целиком" }
                   if target.parts?.contains(where:{ $0.kind == "paired" }) == true {
                       return asset.mediaSubtypes.contains(.photoLive) ? "Live Photo проверено" : "Фото и MOV проверены"
                   }
                   return target.parts?.isEmpty == true ? "Оригинал проверен" : "Оригинал и правки проверены"
               }
           }
-          private func safeAsset(_ a: PHAsset) -> Bool {
+          private func burstIssue(_ key: String, _ rows: [Finding]) -> String? {
+              guard !key.isEmpty, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
+                  return "Серия · нужен полный доступ"
+              }
+              let opts = PHFetchOptions()
+              opts.includeAllBurstAssets = true
+              opts.includeHiddenAssets = true
+              let members = PHAsset.fetchAssets(withBurstIdentifier: key, options: opts)
+              let ids = Set(rows.map { $0.id })
+              guard members.count > 0, ids.count == rows.count else { return "Состав серии не подтверждён" }
+              var seen = Set<String>()
+              for i in 0..<members.count {
+                  let a = members.object(at:i)
+                  guard a.burstIdentifier == key, seen.insert(a.localIdentifier).inserted else {
+                      return "Состав серии изменился"
+                  }
+                  if a.isHidden || a.isFavorite { return "В серии есть защищённые кадры" }
+              }
+              guard seen == ids else { return "Серия · в списке \(seen.intersection(ids).count) из \(seen.count) кадров" }
+              guard rows.allSatisfy({ $0.ready }) else { return "Серия · есть непроверенные кадры" }
+              return nil
+          }
+          private func burstGroups(_ rows: [Finding]) -> [String:[Finding]] {
+              var groups = [String:[Finding]]()
+              for f in rows {
+                  if let key = f.asset.burstIdentifier { groups[key,default:[]].append(f) }
+              }
+              return groups
+          }
+          private func safeAsset(_ a: PHAsset, simpleBurst: Bool = false) -> Bool {
               a.sourceType == .typeUserLibrary && !a.isHidden && !a.isFavorite &&
-              a.burstIdentifier == nil &&
+              (a.burstIdentifier == nil || simpleBurst) &&
               a.canPerform(.delete) && a.modificationDate != nil
           }
           private func verify(_ a: PHAsset, _ t: Target, _ allow: Bool, _ label:String, _ progress:@escaping Progress35) async -> String {
@@ -142,7 +172,13 @@ jobs:
                   let (sha, size) = try await read(original,meter)
                   guard sha == t.sha, size == t.size else { return "Оригинал отличается" }
                   guard allow, let parts = t.parts else { return "SHA-256 совпал · просмотр" }
-                  guard tagFor(a) == t.tag, safeAsset(a) else { return explain36(a) }
+                  if a.burstIdentifier != nil {
+                      guard a.mediaType == .image, !a.mediaSubtypes.contains(.photoLive),
+                            original.type == .photo, resources.count == 1, parts.isEmpty else {
+                          return "Серия · особый состав кадра"
+                      }
+                  }
+                  guard tagFor(a) == t.tag, safeAsset(a,simpleBurst:true) else { return explain36(a) }
                   if let reason = pairIssue39(a,resources,parts) { return reason }
                   if (parts.contains(where:{ $0.kind == "jpeg" }) && a.mediaType != .video) ||
                      (parts.contains(where:{ $0.kind == "base8" }) && a.mediaType != .image) {
@@ -211,6 +247,15 @@ jobs:
                   codes[t.tag] = (reason.isEmpty || reason.hasPrefix("SHA-256")) ? "C" : "B"
                   results.append(Finding(asset:a,target:t,reason:reason))
               }
+              for (key,rows) in burstGroups(results) {
+                  if let issue = burstIssue(key,rows) {
+                      for i in results.indices where results[i].asset.burstIdentifier == key {
+                          let f = results[i]
+                          codes[f.target.tag] = "B"
+                          if f.ready { results[i] = Finding(asset:f.asset,target:f.target,reason:issue) }
+                      }
+                  }
+              }
               return (results,codes)
           }
           private struct Issue: LocalizedError {
@@ -223,7 +268,12 @@ jobs:
               func fresh() throws -> [PHAsset] {
                   guard batch.live, !ids.isEmpty, Set(ids).count == ids.count,
                         PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { throw fail }
-                  let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options:nil)
+                  for (key,rows) in burstGroups(chosen) {
+                      if let issue = burstIssue(key,rows) { throw Issue(issue) }
+                  }
+                  let options = PHFetchOptions()
+                  options.includeAllBurstAssets = true
+                  let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options:options)
                   guard fetched.count == ids.count else { throw fail }
                   var lookup = [String:PHAsset]()
                   for i in 0..<fetched.count {
@@ -231,7 +281,8 @@ jobs:
                       lookup[a.localIdentifier] = a
                   }
                   return try chosen.map { f in
-                      guard f.ready, let a = lookup[f.id], safeAsset(a), tagFor(a) == f.target.tag,
+                      guard f.ready, let a = lookup[f.id], a.burstIdentifier == f.asset.burstIdentifier,
+                            safeAsset(a,simpleBurst:true), tagFor(a) == f.target.tag,
                             a.modificationDate == f.asset.modificationDate else { throw fail }
                       return a
                   }
@@ -335,7 +386,10 @@ jobs:
               private var total: Int { selected.reduce(0) { $0 + $1.bytes } }
               private func toggle(_ f: Finding) {
                   guard f.ready else { return }
-                  if !picked.insert(f.id).inserted { picked.remove(f.id) }
+                  if let key = f.asset.burstIdentifier {
+                      let ids = ready.filter { $0.asset.burstIdentifier == key }.map { $0.id }
+                      if picked.contains(f.id) { picked.subtract(ids) } else { picked.formUnion(ids) }
+                  } else if !picked.insert(f.id).inserted { picked.remove(f.id) }
               }
               private func reset() {
                   batch = nil
@@ -369,6 +423,8 @@ jobs:
                       let blocked = codes.values.filter { $0 == "B" }.count
                       let ambiguous = codes.values.filter { $0 == "A" }.count
                       status = "В списке \(b.items.count) · совпало \(codes.count-blocked-ambiguous)\nНет среди доступных — \(missing) · заблокировано — \(blocked) · неоднозначно — \(ambiguous)"
+                      let groups = burstGroups(ready)
+                      if !groups.isEmpty { status += "\nПроверено серий · \(groups.count). Выбор серии целиком." }
                       status += synced
                       if !full { status += "\nОграниченный доступ. Только просмотр." }
                       else if current.version == 1 || (current.version == 5 && ready.isEmpty && extras.isEmpty) {
@@ -571,7 +627,7 @@ jobs:
                           Button("Отмена",role:.cancel) {}
                           Button("Проверить и удалить",role:.destructive) { Task { await removeSelection() } }
                       } message: {
-                          Text("Выбрано \(amount(total)) по архиву. Удалятся объекты целиком со всеми правками. При синхронизации с iCloud они исчезнут и на других устройствах. Продолжай, только если QR создан на твоём ПК и обе копии сохранены.")
+                          Text((burstGroups(selected).isEmpty ? "" : "Будут удалены целые серии · \(burstGroups(selected).count). ") + "Выбрано \(amount(total)) по архиву. Удалятся объекты целиком со всеми правками. При синхронизации с iCloud они исчезнут и на других устройствах. Продолжай, только если QR создан на твоём ПК и обе копии сохранены.")
                       }
                       .fullScreenCover(item:$detail) { f in
                           VStack {
@@ -621,7 +677,6 @@ jobs:
           private func explain36(_ a: PHAsset) -> String {
               if a.isHidden { return "Скрытый объект" }
               if a.isFavorite { return "Избранное" }
-              if a.burstIdentifier != nil { return "Серийная съёмка" }
               if a.sourceType != .typeUserLibrary { return "Другой источник" }
               if !a.canPerform(.delete) { return "iOS не разрешает удаление" }
               if a.modificationDate == nil { return "Нет даты изменения" }
@@ -914,7 +969,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.8 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.9 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1113,13 +1168,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.8</string>
+          	<string>0.9</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>9</string>
+          	<string>10</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
