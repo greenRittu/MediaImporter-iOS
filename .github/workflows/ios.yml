@@ -1,4 +1,4 @@
-name: MI PhotoKit Probe
+name: Media Importer iPhone 0.12
 'on':
   workflow_dispatch:
 permissions: {}
@@ -428,6 +428,8 @@ jobs:
               var body: some Scene { WindowGroup { Review35() } }
           }
           @MainActor struct Review35: View {
+              @State private var wifiCode12:String?
+              @State private var wifiShow12=false
               @State private var camera = false
               @State private var scanID = UUID()
               @State private var choosing = false
@@ -697,7 +699,7 @@ jobs:
                               }
                           }.padding(.horizontal)
                       }
-                      .navigationTitle("MI Проверка 0.11.1")
+                      .navigationTitle("Media Importer")
                       .disabled(busy)
                       .safeAreaInset(edge:.bottom) { if !ready.isEmpty { bar } }
                       .alert("Удалить из «Фото» \(picked.count) объектов?",isPresented:$confirm) {
@@ -723,7 +725,10 @@ jobs:
                           }.preferredColorScheme(.dark)
                       }
                       .sheet(isPresented:$showSummary39) { Summary39(text:summaryText39) }
-                      .sheet(isPresented:$camera) {
+                      .sheet(isPresented:$wifiShow12,onDismiss:{wifiCode12=nil}){
+                          if let code=wifiCode12{Import12(code:code)}
+                      }
+                      .sheet(isPresented:$camera,onDismiss:{if wifiCode12 != nil{wifiShow12=true}}) {
                           NavigationStack {
                               VStack(spacing:8) {
                               Camera33 { code in
@@ -733,9 +738,10 @@ jobs:
                                       status = "Не удалось запустить сканер. Открой камеру повторно."
                                       return
                                   }
+                                  if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|"].contains(format) else {
-                                      status = "MI 0.11.1 · QR распознан, но формат не поддерживается. Используй QR из окна очистки Media Importer."
+                                      status = "MI 0.12.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -745,7 +751,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.11.1").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.12.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -1109,7 +1115,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.11.1 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.12.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1309,6 +1315,263 @@ jobs:
               }
           }
 
+          import Security
+
+          private final class Trust12:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
+              let pin:String
+              init(_ pin:String){ self.pin=pin }
+              func urlSession(_ session:URLSession,didReceive challenge:URLAuthenticationChallenge,completionHandler:@escaping (URLSession.AuthChallengeDisposition,URLCredential?)->Void){
+                  guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                        let trust=challenge.protectionSpace.serverTrust,
+                        let cert=(SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
+                        Data(SHA256.hash(data:SecCertificateCopyData(cert) as Data)).base64EncodedString()==pin
+                  else { completionHandler(.cancelAuthenticationChallenge,nil);return }
+                  completionHandler(.useCredential,URLCredential(trust:trust))
+              }
+              func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
+          }
+          private struct Item12:Identifiable,Sendable {
+              let id:String, tag:String, version:String, name:String, month:String, category:String, detail:String
+          }
+          private func parts12(_ a:PHAsset)->[PHAssetResource] {
+              var parts=PHAssetResource.assetResources(for:a)
+              if let i=parts.firstIndex(where:{$0.type == .photo || $0.type == .video}) {parts.swapAt(0,i)}
+              return parts
+          }
+          private func version12(_ a:PHAsset,_ parts:[PHAssetResource])->String {
+              let fields=parts.map { String($0.type.rawValue)+":"+$0.originalFilename+":"+$0.uniformTypeIdentifier }
+              return digest(a.localIdentifier+"|"+String(a.modificationDate?.timeIntervalSince1970 ?? 0)+"|"+fields.joined(separator:"|"))
+          }
+          private final class Link12:@unchecked Sendable {
+              let base:String
+              let session:URLSession
+              init(_ code:String)throws{
+                  let p=code.components(separatedBy:"|")
+                  guard p.count==5,p[0]=="MIW",let port=Int(p[2]),(1024...65535).contains(port),String(port)==p[2],
+                        p[3].range(of:"^[a-f0-9]{40}$",options:.regularExpression) != nil, Data(base64Encoded:p[4])?.count==32 else{throw Issue("Неверный QR импорта")}
+                  let octets=p[1].components(separatedBy:".").compactMap{UInt8($0)}
+                  guard octets.count==4,octets.map({String($0)}).joined(separator:".")==p[1],
+                        octets[0]==10 || (octets[0]==192 && octets[1]==168) || (octets[0]==172 && (16...31).contains(octets[1])) else{throw Issue("Нужна домашняя сеть")}
+                  base="https://\(p[1]):\(port)/\(p[3])/"
+                  let cfg=URLSessionConfiguration.ephemeral
+                  cfg.connectionProxyDictionary=[:]
+                  cfg.allowsCellularAccess=false
+                  cfg.timeoutIntervalForRequest=300
+                  cfg.timeoutIntervalForResource=900
+                  session=URLSession(configuration:cfg,delegate:Trust12(p[4]),delegateQueue:nil)
+              }
+              deinit{session.invalidateAndCancel()}
+              func post(_ path:String,_ bytes:Data=Data()) async throws -> String {
+                  try Task.checkCancellation()
+                  guard let url=URL(string:base+path) else{throw Issue("Ошибка адреса")}
+                  var request=URLRequest(url:url)
+                  request.httpMethod="POST"
+                  request.httpBody=bytes
+                  request.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+                  request.setValue(String(bytes.count),forHTTPHeaderField:"Content-Length")
+                  let (data,response)=try await session.data(for:request)
+                  guard (response as? HTTPURLResponse)?.statusCode==200 else{throw Issue("ПК остановил приём. Проверь сообщение на ПК и повтори.")}
+                  return String(decoding:data,as:UTF8.self)
+              }
+              func list() async throws -> [Item12] {
+                  let map=try await post("list")
+                  var names=Set<String>(), legacy=Set<String>(), versions=Set<String>(), prior=Set<String>()
+                  for line in map.split(separator:"\n"){
+                      let fields=line.split(separator:" ").map(String.init)
+                      if fields.count==2 && fields[0]=="N"{names.insert(fields[1])}
+                      if fields.count==2 && fields[0]=="U"{legacy.insert(fields[1])}
+                      if fields.count==3 && fields[0]=="D"{prior.insert(fields[1]);versions.insert(fields[2])}
+                  }
+                  let access=await PHPhotoLibrary.requestAuthorization(for:.readWrite)
+                  guard access == .authorized || access == .limited else{throw Issue("Разреши доступ к Фото")}
+                  let opts=PHFetchOptions()
+                  opts.includeHiddenAssets=false
+                  opts.includeAllBurstAssets=true
+                  opts.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)]
+                  let result=PHAsset.fetchAssets(with:opts)
+                  let fmt=DateFormatter()
+                  fmt.locale=Locale(identifier:"en_US_POSIX");fmt.dateFormat="yyyyMM"
+                  var items=[Item12]()
+                  for i in 0..<result.count {
+                      try Task.checkCancellation()
+                      autoreleasepool {
+                          let a=result.object(at:i)
+                          guard a.mediaType == .image || a.mediaType == .video else{return}
+                          let pieces=parts12(a)
+                          let name=pieces.first?.originalFilename ?? "Нет оригинала"
+                          let tag=digest(String(a.localIdentifier.prefix(while:{$0 != "/"})).uppercased())
+                          let ver=version12(a,pieces)
+                          let status:String
+                          if versions.contains(ver){status="Получено"}
+                          else if prior.contains(tag){status="Изменены"}
+                          else if legacy.contains(tag) || names.contains(digest(name.uppercased())) || pieces.isEmpty {status="Сверить"}
+                          else{status="Новые"}
+                          let kind=a.mediaSubtypes.contains(.photoLive) ? "Live Photo" : (a.mediaType == .video ? "Видео" : "Фото")
+                          let day=a.creationDate?.formatted(date:.numeric,time:.shortened) ?? "Без даты"
+                          items.append(Item12(id:a.localIdentifier,tag:tag,version:ver,name:name,month:fmt.string(from:a.creationDate ?? Date()),category:status,detail:"\(day) · \(kind) · \(pieces.count)"))
+                      }
+                  }
+                  return items
+              }
+              func send(_ item:Item12, _ update:@escaping @Sendable(String)->Void) async throws ->String {
+                  let opts=PHFetchOptions();opts.includeAllBurstAssets=true
+                  func current() throws -> [PHAssetResource] {
+                      guard let a=PHAsset.fetchAssets(withLocalIdentifiers:[item.id],options:opts).firstObject,!a.isHidden else{throw Issue("Нет доступа к объекту")}
+                      let parts=parts12(a)
+                      guard version12(a,parts)==item.version,let main=parts.first,main.type == .photo || main.type == .video else{throw Issue("Объект изменён или оригинал недоступен. Обнови список.")}
+                      if a.mediaSubtypes.contains(.photoLive) && !parts.contains(where:{$0.type == .pairedVideo}){throw Issue("Нет видео Live Photo")}
+                      return parts
+                  }
+                  let resources=try current()
+                  var lines=[String]()
+                  for (i,r) in resources.enumerated(){
+                      try Task.checkCancellation()
+                      let key=item.version+"/\(i)"
+                      let path=FileManager.default.temporaryDirectory.appendingPathComponent("mi-"+UUID().uuidString)
+                      defer{try? FileManager.default.removeItem(at:path)}
+                      let op=PHAssetResourceRequestOptions();op.isNetworkAccessAllowed=false
+                      update("Подготовка \(i+1)/\(resources.count) · \(r.originalFilename)")
+                      try await PHAssetResourceManager.default().writeData(for:r,toFile:path,options:op)
+                      let file=try FileHandle(forReadingFrom:path)
+                      defer{try? file.close()}
+                      let total=try file.seekToEnd()
+                      try file.seek(toOffset:0)
+                      let answer=try await post("offset/"+key)
+                      guard let resume=UInt64(answer),resume<=total,total>0 else{throw Issue("Недопустимый размер ресурса")}
+                      var done:UInt64=0
+                      var hasher=SHA256()
+                      while done<total {
+                          try Task.checkCancellation()
+                          let n=Int(min(8*1024*1024,(done<resume ? resume : total)-done))
+                          guard let chunk=try file.read(upToCount:n),!chunk.isEmpty else{throw Issue("Ошибка чтения")}
+                          hasher.update(data:chunk)
+                          let next=done+UInt64(chunk.count)
+                          if done>=resume {
+                              let result=try await post("put/"+key+"/\(done)",chunk)
+                              guard UInt64(result)==next else{throw Issue("Не подтверждена часть файла")}
+                          }
+                          done=next
+                          let phase=done<=resume ? "Сверка" : "Передача"
+                          update("\(phase) \(i+1)/\(resources.count) · \(done*100/total)% · \(total/1000000) МБ")
+                      }
+                      lines.append("\(r.type.rawValue)|\(total)|\(hex(hasher.finalize()))|"+Data(r.originalFilename.utf8).base64EncodedString())
+                  }
+                  _=try current()
+                  update("Проверка SHA-256 на ПК")
+                  let ack=try await post("finish/"+item.version+"/"+item.tag+"/"+item.month,Data(lines.joined(separator:"\n").utf8))
+                  guard ack=="ok" || ack=="same" else{throw Issue("Нет подтверждения ПК")}
+                  return ack
+              }
+          }
+          private struct Tile12:View {
+              let id:String
+              @State private var image:UIImage?
+              var body:some View {
+                  Group {
+                      if let image {Image(uiImage:image).resizable().scaledToFill()}
+                      else {Image(systemName:"photo")}
+                  }.frame(width:52,height:52).clipShape(RoundedRectangle(cornerRadius:8))
+                  .task(id:id){
+                      let op=PHFetchOptions();op.includeAllBurstAssets=true
+                      guard let a=PHAsset.fetchAssets(withLocalIdentifiers:[id],options:op).firstObject else{return}
+                      let opt=PHImageRequestOptions();opt.isNetworkAccessAllowed=false
+                      PHImageManager.default().requestImage(for:a,targetSize:CGSize(width:120,height:120),contentMode:.aspectFill,options:opt){ picture,_ in
+                          DispatchQueue.main.async{image=picture}
+                      }
+                  }
+              }
+          }
+          @MainActor private struct Import12:View {
+              let code:String
+              @Environment(\.dismiss) private var dismiss
+              @State private var link:Link12?
+              @State private var rows=[Item12]()
+              @State private var picked=Set<String>()
+              @State private var sent=Set<String>()
+              @State private var filter="Новые"
+              @State private var note="Подключение к ПК…"
+              @State private var running=false
+              @State private var currentTask:Task<Void,Never>?
+              private let tabs=["Новые","Изменены","Сверить","Получено"]
+              private func group(_ row:Item12)->String{sent.contains(row.id) ? "Получено" : row.category}
+              private var visible:[Item12]{rows.filter{group($0)==filter}}
+              private func refresh() async {
+                  running=true
+                  defer{running=false}
+                  do{
+                      let l=try Link12(code)
+                      note="Подключение и чтение списка…"
+                      let list=try await l.list()
+                      rows=list;link=l;picked=[];sent=[]
+                      filter=tabs.first(where:{s in list.contains{$0.category==s}}) ?? "Новые"
+                      note="Доступно \(rows.count) · скрытые исключены · без загрузки iCloud"
+                  }catch{note=error.localizedDescription}
+              }
+              private func start(){
+                  guard let l=link,!running else{return}
+                  let queue=rows.filter{picked.contains($0.id)}
+                  running=true
+                  currentTask=Task {
+                      let prior=UIApplication.shared.isIdleTimerDisabled
+                      UIApplication.shared.isIdleTimerDisabled=true
+                      defer{UIApplication.shared.isIdleTimerDisabled=prior;running=false;currentTask=nil}
+                      var count=0,same=0
+                      for item in queue{
+                          do{
+                              try Task.checkCancellation()
+                              let prefix="\(count+1)/\(queue.count) · \(item.name)"
+                              note=prefix
+                              let result=try await l.send(item){ text in
+                                  Task { @MainActor in if running {note=prefix+"\n"+text} }
+                              }
+                              if result=="same"{same+=1}
+                              count+=1;sent.insert(item.id);picked.remove(item.id)
+                          }catch{
+                              note="\(item.name) · \(Task.isCancelled ? "Пауза" : error.localizedDescription)\nГотово \(count). Для докачки повтори отправку."
+                              return
+                          }
+                      }
+                      note="Готово \(count) · уже в архиве \(same). На iPhone всё сохранено."
+                  }
+              }
+              var body:some View{
+                  NavigationStack {
+                      VStack(alignment:.leading,spacing:9){
+                          Text(note).font(.footnote).padding(.horizontal)
+                          Picker("Статус",selection:$filter){ForEach(tabs,id:\.self){s in Text(s).tag(s)}}.pickerStyle(.segmented).padding(.horizontal)
+                          if filter=="Сверить"{Text("Есть совпадение имени или UUID с прежним каталогом либо нет сведений. Выбери вручную.").font(.caption).padding(.horizontal)}
+                          if filter=="Получено"{Text("По квитанции ПК. Содержимое повторно не читалось.").font(.caption).padding(.horizontal)}
+                          HStack{
+                              Text("В разделе \(visible.count)")
+                              Spacer()
+                              if filter != "Получено"{ Button("Выбрать раздел"){picked.formUnion(visible.map(\.id))} }
+                              Button("Снять все"){picked=[]}
+                          }.font(.caption).padding(.horizontal).disabled(running)
+                          List(visible){ row in
+                              Button{
+                                  if !picked.insert(row.id).inserted{picked.remove(row.id)}
+                              }label:{
+                                  HStack{
+                                      Tile12(id:row.id)
+                                      VStack(alignment:.leading){Text(row.name).lineLimit(1);Text(row.detail).font(.caption).foregroundStyle(.secondary)}
+                                      Spacer()
+                                      Image(systemName:group(row)=="Получено" ? "checkmark.seal" : (picked.contains(row.id) ? "checkmark.circle.fill":"circle"))
+                                  }
+                              }.disabled(running || group(row)=="Получено")
+                          }.listStyle(.plain)
+                          if running{
+                              HStack{ProgressView();Spacer();if currentTask != nil{Button("Пауза"){currentTask?.cancel()}}}.padding(.horizontal)
+                          }else{
+                              Button("Передать на ПК · \(picked.count)"){start()}.buttonStyle(.borderedProminent).controlSize(.large).disabled(picked.isEmpty).frame(maxWidth:.infinity)
+                          }
+                      }.navigationTitle("Импорт по Wi-Fi").navigationBarTitleDisplayMode(.inline)
+                      .toolbar{
+                          ToolbarItem(placement:.cancellationAction){Button("Закрыть"){dismiss()}.disabled(running)}
+                          ToolbarItem(placement:.primaryAction){Button("Обновить"){Task{await refresh()}}.disabled(running)}
+                      }
+                  }.interactiveDismissDisabled(running).task{await refresh()}
+              }
+          }
           END_SWIFT
           cat > Payload/MIProbe.app/Info.plist <<'END_PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -1316,7 +1579,7 @@ jobs:
           <plist version="1.0">
           <dict>
           	<key>CFBundleDisplayName</key>
-          	<string>MI Проверка</string>
+          	<string>Media Importer</string>
           	<key>CFBundleExecutable</key>
           	<string>MIProbe</string>
           	<key>CFBundleIdentifier</key>
@@ -1328,13 +1591,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.11.1</string>
+          	<string>0.12.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>13</string>
+          	<string>14</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
@@ -1365,9 +1628,9 @@ jobs:
           	<key>NSCameraUsageDescription</key>
           	<string>Сканирование QR с компьютера для проверки архива.</string>
           	<key>NSLocalNetworkUsageDescription</key>
-          	<string>Сверка с ПК, отправка статусов и сохранение дополнительных JPEG и AAE по запросу.</string>
+          	<string>Передача выбранных оригиналов и правок на свой ПК, сверка и отправка статусов.</string>
           	<key>NSPhotoLibraryUsageDescription</key>
-          	<string>Сверка с архивом, просмотр и удаление выбранных фото и видео после подтверждения.</string>
+          	<string>Импорт выбранных материалов на ПК, просмотр, сверка и отдельная очистка после подтверждения.</string>
           	<key>UIDeviceFamily</key>
           	<array>
           		<integer>1</integer>
