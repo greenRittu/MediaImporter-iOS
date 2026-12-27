@@ -1,4 +1,4 @@
-name: Media Importer iPhone 0.14
+name: Media Importer iPhone 0.15
 'on':
   workflow_dispatch:
 permissions: {}
@@ -743,7 +743,7 @@ jobs:
                       }
                       .sheet(isPresented:$showSummary39) { Summary39(text:summaryText39) }
                       .sheet(isPresented:$wifiShow12,onDismiss:{wifiCode12=nil}){
-                          if let code=wifiCode12{Import12(code:code)}
+                          if let code=wifiCode12{ if code.hasPrefix("MIS|") { Status56(code:code) } else { Import12(code:code) } }
                       }
                       .sheet(isPresented:$camera,onDismiss:{if wifiCode12 != nil{wifiShow12=true}}) {
                           NavigationStack {
@@ -755,10 +755,11 @@ jobs:
                                       status = "Не удалось запустить сканер. Открой камеру повторно."
                                       return
                                   }
+                                  if code.hasPrefix("MIS|"){reset();wifiCode12=code;status="Состояние iPhone · только проверка";return}
                                   if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|","MI9|"].contains(format) else {
-                                      status = "MI 0.14.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
+                                      status = "MI 0.15.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -768,7 +769,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.14.0").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.15.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -1132,7 +1133,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.14.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.15.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1387,7 +1388,7 @@ jobs:
               let session:URLSession
               init(_ code:String)throws{
                   let p=code.components(separatedBy:"|")
-                  guard p.count==5,p[0]=="MIW",let port=Int(p[2]),(1024...65535).contains(port),String(port)==p[2],
+                  guard p.count==5,["MIW","MIS"].contains(p[0]),let port=Int(p[2]),(1024...65535).contains(port),String(port)==p[2],
                         p[3].range(of:"^[a-f0-9]{40}$",options:.regularExpression) != nil, Data(base64Encoded:p[4])?.count==32 else{throw Issue("Неверный QR импорта")}
                   let octets=p[1].components(separatedBy:".").compactMap{UInt8($0)}
                   guard octets.count==4,octets.map({String($0)}).joined(separator:".")==p[1],
@@ -1561,6 +1562,167 @@ jobs:
                   }
               }
           }
+          private struct Resource56: Encodable, Sendable {
+              let type: Int
+              var sha = ""
+              var error = ""
+          }
+          private struct Row56: Encodable, Identifiable, Sendable {
+              let tag, version, name, flags: String
+              var resources: [Resource56]
+              var id: String { version }
+              var checked: Bool { !resources.isEmpty && resources.allSatisfy { !$0.sha.isEmpty } }
+              var detail: String {
+                  var labels = [flags.contains("V") ? "Видео" : "Фото"]
+                  if flags.contains("F") { labels.append("♥") }
+                  if flags.contains("L") { labels.append("Live") }
+                  if flags.contains("B") { labels.append("Серия") }
+                  if checked { labels.append("SHA-256 прочитан") }
+                  return labels.joined(separator:" · ")
+              }
+          }
+          private struct Payload56: Encodable, Sendable {
+              let limited: Bool
+              let rows: [Row56]
+          }
+          private struct Local56: Identifiable {
+              let asset: PHAsset
+              var row: Row56
+              var id: String { asset.localIdentifier }
+          }
+          private func collect56() async throws -> [Local56] {
+              let opts = PHFetchOptions()
+              opts.includeAllBurstAssets = true
+              opts.includeHiddenAssets = false
+              opts.sortDescriptors = [NSSortDescriptor(key:"creationDate",ascending:false)]
+              let found = PHAsset.fetchAssets(with:opts)
+              var list = [Local56]()
+              for i in 0..<found.count {
+                  try Task.checkCancellation()
+                  autoreleasepool {
+                      let a = found.object(at:i)
+                      guard !a.isHidden, a.mediaType == .image || a.mediaType == .video else { return }
+                      let parts = parts12(a)
+                      var flags = a.mediaType == .video ? "V" : "P"
+                      if a.isFavorite { flags += "F" }
+                      if a.mediaSubtypes.contains(.photoLive) { flags += "L" }
+                      if a.burstIdentifier != nil { flags += "B" }
+                      if a.sourceType != .typeUserLibrary { flags += "S" }
+                      if !a.canPerform(.delete) { flags += "X" }
+                      let tag = digest(String(a.localIdentifier.prefix(while:{$0 != "/"})).uppercased())
+                      let row = Row56(tag:tag,version:version12(a,parts),name:parts.first?.originalFilename ?? "Без имени",flags:flags,resources:parts.map { Resource56(type:$0.type.rawValue) })
+                      list.append(Local56(asset:a,row:row))
+                  }
+              }
+              return list
+          }
+          private func probe56(_ id:String,_ original:Row56) async throws -> Row56 {
+              let o = PHFetchOptions()
+              o.includeAllBurstAssets = true
+              o.includeHiddenAssets = false
+              guard let a = PHAsset.fetchAssets(withLocalIdentifiers:[id],options:o).firstObject, !a.isHidden else {throw Issue("Объект недоступен. Обнови список.")}
+              let parts = parts12(a)
+              guard version12(a,parts) == original.version, parts.count == original.resources.count else {throw Issue("Объект изменился. Обнови список.")}
+              var row = original
+              for (i,p) in parts.enumerated() {
+                  try Task.checkCancellation()
+                  let m = Meter36(0,"") { _ in }
+                  defer { m.finish() }
+                  row.resources[i] = Resource56(type:p.type.rawValue)
+                  do {
+                      let (h,n) = try await read(p,m)
+                      if n > 0 { row.resources[i].sha = h } else {row.resources[i].error = "0 байт"}
+                  } catch {
+                      let e = error as NSError
+                      row.resources[i].error = "\(e.domain) \(e.code)"
+                  }
+              }
+              return row
+          }
+          @MainActor private struct Status56: View {
+              let code:String
+              @Environment(\.dismiss) private var dismiss
+              @State private var list = [Local56]()
+              @State private var busy = false
+              @State private var search = ""
+              @State private var limited = false
+              @State private var note = "Читаю список…"
+              @State private var work:Task<Void,Never>?
+              private func refresh() async {
+                  busy=true
+                  defer { busy=false }
+                  do {
+                      let access = await PHPhotoLibrary.requestAuthorization(for:.readWrite)
+                      guard access == .authorized || access == .limited else {throw Issue("Нет доступа к Фото")}
+                      limited = access == .limited
+                      list = try await collect56()
+                      note = "На ПК уйдут имена, признаки, идентификаторы в виде хешей и результаты проверок. Фото и видео останутся на телефоне."
+                  } catch { note = error.localizedDescription }
+              }
+              private func send(_ ids:[String]) {
+                  guard !busy else {return}
+                  busy=true
+                  work=Task {
+                      defer {busy=false}
+                      do {
+                          let link=try Link12(code)
+                          let wanted=Set(ids)
+                          var n=0
+                          for i in list.indices where wanted.contains(list[i].id) {
+                              try Task.checkCancellation()
+                              n += 1
+                              let current=list[i]
+                              note="Читаю \(n) из \(ids.count) · \(current.row.name)"
+                              let updated=try await probe56(current.id,current.row)
+                              list[i].row=updated
+                          }
+                          try Task.checkCancellation()
+                          let data=try JSONEncoder().encode(Payload56(limited:limited,rows:list.map{$0.row}))
+                          guard data.count <= 8388608 else {throw Issue("Список больше 8 МБ")}
+                          guard try await link.post("status56",data) == "ok" else {throw Issue("ПК не принял отчёт")}
+                          note="Список доставлен. Результат смотри на ПК. Нажми на строку ниже для проверки одного объекта и обновления отчёта."
+                      } catch { note=Task.isCancelled ? "Проверка остановлена" : error.localizedDescription }
+                  }
+              }
+              private func thumb(_ v:Local56) -> Finding {
+                  let t=Target(parts:nil,hints:[],sha:"",tag:v.row.tag,size:0)
+                  return Finding(asset:v.asset,target:t,reason:"Просмотр")
+              }
+              var body:some View {
+                  NavigationStack {
+                      VStack(alignment:.leading,spacing:9) {
+                          Text("\(list.count) · \(limited ? "Ограниченный доступ" : "Видимая медиатека") · без удаления").font(.headline)
+                          Text(note).font(.footnote).foregroundStyle(.secondary)
+                          if busy {
+                              ProgressView()
+                              if work != nil { Button("Остановить после ресурса"){work?.cancel()} }
+                          } else {
+                              Button("Отправить список на ПК"){send([])}.buttonStyle(.borderedProminent)
+                              Button("Прочитать все ресурсы и отправить SHA-256"){send(list.map{$0.id})}.font(.footnote)
+                          }
+                          TextField("Поиск по имени",text:$search).textFieldStyle(.roundedBorder)
+                          List(list.filter { search.isEmpty || $0.row.name.localizedCaseInsensitiveContains(search) }) { v in
+                              Button {send([v.id])} label:{
+                                  HStack {
+                                      Picture35(item:thumb(v),large:false).frame(width:62,height:62).clipped()
+                                      VStack(alignment:.leading){
+                                          Text(v.row.name).lineLimit(1)
+                                          Text(v.row.detail).font(.caption).foregroundStyle(.secondary)
+                                          ForEach(v.row.resources.indices,id:\.self) { i in
+                                              if !v.row.resources[i].error.isEmpty { Text("№\(i+1) · \(v.row.resources[i].error)").font(.caption).foregroundStyle(.orange) }
+                                          }
+                                      }
+                                  }
+                              }.disabled(busy)
+                          }.listStyle(.plain)
+                      }.padding(.horizontal)
+                      .navigationTitle("Состояние iPhone").navigationBarTitleDisplayMode(.inline)
+                      .toolbar { Button("Закрыть"){work?.cancel();dismiss()} }
+                      .task {await refresh()}
+                  }.onDisappear {work?.cancel()}
+              }
+          }
+
           @MainActor private struct Import12:View {
               let code:String
               @Environment(\.dismiss) private var dismiss
@@ -1676,13 +1838,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.14.0</string>
+          	<string>0.15.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>16</string>
+          	<string>17</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
