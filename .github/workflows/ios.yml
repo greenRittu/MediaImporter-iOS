@@ -1,4 +1,4 @@
-name: Media Importer iPhone 0.17
+name: Media Importer iPhone 0.18
 'on':
   workflow_dispatch:
 permissions: {}
@@ -259,6 +259,7 @@ jobs:
                       let type: PHAssetResourceType
                       switch p.kind {
                       case "paired": type = .pairedVideo
+                      case "pairedRender": type = .fullSizePairedVideo
                       case "adjustment": type = .adjustmentData
                       case "render": type = a.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
                       default: return "Неизвестный тип компонента"
@@ -267,6 +268,7 @@ jobs:
                       guard found.count == 1, let r = found.first else { return "Другой тип правки" }
                       let (h, n) = try await read(r,meter)
                       guard h == p.sha, n == p.size else {
+                          if p.kind == "pairedRender" {return "Готовое видео Live Photo отличается"}
                           if p.kind == "paired" { return "Видео Live Photo отличается" }
                           return p.kind == "render" ? "Правка отличается" : "Метаданные правки отличаются"
                       }
@@ -765,7 +767,7 @@ jobs:
                                   if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|","MI9|"].contains(format) else {
-                                      status = "MI 0.17.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
+                                      status = "MI 0.18.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -775,7 +777,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.17.0").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.18.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -826,6 +828,7 @@ jobs:
                   case "jpeg": return "JPEG"
                   case "aae16": return "AAE [16]"
                   case "paired": return "MOV Live Photo"
+                  case "pairedRender": return "Готовое видео Live Photo"
                   case "render": return "готовая версия"
                   default: return "данные правки"
                   }
@@ -1108,6 +1111,14 @@ jobs:
               } catch { return "\nНе все прошлые отчёты переданы. Повтор при следующем QR этого ПК." }
           }
           private func pairIssue39(_ a: PHAsset, _ resources: [PHAssetResource], _ parts: [Piece]) -> String? {
+              let rendered = resources.filter{$0.type == .fullSizePairedVideo}.count
+              let expectedRendered = parts.filter{$0.kind=="pairedRender"}.count
+              if rendered != 0 || expectedRendered != 0 {
+                  guard a.mediaType == .image, rendered == 1, expectedRendered == 1,
+                        resources.count == 5, parts.count == 4,
+                        resources.filter({$0.type == .adjustmentData}).count == 1,
+                        resources.filter({$0.type == .fullSizePhoto}).count == 1 else {return "Неполная правка Live Photo"}
+              }
               let count = resources.filter { $0.type == .pairedVideo }.count
               let expected = parts.filter { $0.kind == "paired" }.count
               let flagged = a.mediaSubtypes.contains(.photoLive)
@@ -1139,7 +1150,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.17.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.18.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1250,6 +1261,11 @@ jobs:
                               }
                           }
                           let kinds = Set(pieces.map { $0.kind })
+                          if kinds.contains("pairedRender") {
+                              guard ["MI7","MI9"].contains(parts[0]),let version=row.version57,validHex(version,64),
+                                    kinds==Set(["paired","pairedRender","adjustment","render"]),pieces.count==4 else{return false}
+                              return pieces.allSatisfy{validHex($0.sha,64) && $0.size>0 && $0.size<10000000000000}
+                          }
                           let edit = kinds.subtracting(["paired","jpeg","aae16","base8"])
                           let supplement = kinds.contains("jpeg") || kinds.contains("aae16") || kinds.contains("base8")
                           if supplement && (!["MI7","MI8","MI9"].contains(parts[0]) || kinds.contains("paired") || edit.isEmpty) { return false }
@@ -1951,13 +1967,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.17.0</string>
+          	<string>0.18.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>19</string>
+          	<string>20</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
