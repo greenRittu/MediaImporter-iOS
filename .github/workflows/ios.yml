@@ -1,4 +1,4 @@
-name: Media Importer iPhone 0.18
+name: Media Importer iPhone 0.19
 'on':
   workflow_dispatch:
 permissions: {}
@@ -130,6 +130,7 @@ jobs:
                   if target.parts?.contains(where:{ $0.kind == "paired" }) == true {
                       return asset.mediaSubtypes.contains(.photoLive) ? "Live Photo проверено" : "Фото и MOV проверены"
                   }
+                  if target.parts?.count == 1 && target.parts?.first?.kind == "aae16" {return "Видео и AAE проверены"}
                   return target.parts?.isEmpty == true ? "Оригинал проверен" : "Оригинал и правки проверены"
               }
           }
@@ -222,6 +223,15 @@ jobs:
                   if let v=t.version57 {
                       guard a.burstIdentifier == nil, version12(a,parts12(a))==v else {return "Версия изменилась или серия"}
                       if a.mediaType == .video && size<65536 {return "Малый размер видео"}
+                  }
+                  if parts.count == 1, let sidecar=parts.first, sidecar.kind=="aae16" {
+                      guard t.version57 != nil, a.mediaType == .video, original.type == .video,
+                            !a.mediaSubtypes.contains(.photoLive), resources.count == 2,
+                            let metadata=resources.first(where:{$0.type.rawValue==16}),
+                            kind40(metadata)=="aae16", (1...16777216).contains(sidecar.size) else {return "Состав видео и AAE отличается"}
+                      let (hash,n)=try await read(metadata,meter)
+                      guard n == sidecar.size, hash == sidecar.sha else {return "Данные AAE отличаются"}
+                      return ""
                   }
                   if t.repair41 == true {
                       let needed: [(String,PHAssetResource)]
@@ -767,7 +777,7 @@ jobs:
                                   if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|","MI9|"].contains(format) else {
-                                      status = "MI 0.18.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
+                                      status = "MI 0.19.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -777,7 +787,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.18.0").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.19.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -1150,7 +1160,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.18.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.19.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1261,6 +1271,12 @@ jobs:
                               }
                           }
                           let kinds = Set(pieces.map { $0.kind })
+                          if pieces.count == 1, let sidecar=pieces.first, sidecar.kind=="aae16" {
+                              guard ["MI7","MI9"].contains(parts[0]),let version=row.version57,validHex(version,64),
+                                    row.size >= 65536, sidecar.sha != row.sha, validHex(sidecar.sha,64),
+                                    (1...16777216).contains(sidecar.size) else {return false}
+                              return true
+                          }
                           if kinds.contains("pairedRender") {
                               guard ["MI7","MI9"].contains(parts[0]),let version=row.version57,validHex(version,64),
                                     kinds==Set(["paired","pairedRender","adjustment","render"]),pieces.count==4 else{return false}
@@ -1967,13 +1983,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.18.0</string>
+          	<string>0.19.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>20</string>
+          	<string>21</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
