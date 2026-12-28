@@ -1,4 +1,4 @@
-name: Media Importer iPhone 0.16
+name: Media Importer iPhone 0.17
 'on':
   workflow_dispatch:
 permissions: {}
@@ -765,7 +765,7 @@ jobs:
                                   if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|","MI9|"].contains(format) else {
-                                      status = "MI 0.16.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
+                                      status = "MI 0.17.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -775,7 +775,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.16.0").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.17.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -1139,7 +1139,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.16.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.17.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1819,6 +1819,8 @@ jobs:
               @Environment(\.dismiss) private var dismiss
               @State private var link:Link12?
               @State private var rows=[Item12]()
+              @State private var errors58=[String:String]()
+              @State private var progress58:UUID?
               @State private var picked=Set<String>()
               @State private var sent=Set<String>()
               @State private var filter="Новые"
@@ -1840,43 +1842,59 @@ jobs:
                       let l=try Link12(code)
                       note="Подключение и чтение списка…"
                       let list=try await l.list()
-                      rows=list;link=l;picked=[];sent=[]
+                      rows=list;link=l;picked=[];sent=[];errors58=[:]
                       filter=tabs.first(where:{s in list.contains{$0.category==s}}) ?? "Новые"
                       note="Доступно \(rows.count) · скрытые исключены · без загрузки iCloud"
                   }catch{note=error.localizedDescription}
               }
               private func start(){
-                  guard let l=link,!running else{return}
-                  let queue=rows.filter{picked.contains($0.id)}
+                  guard let l=link,!running,filter != "Получено" else{return}
+                  let queue=visible.filter{picked.contains($0.id)}
+                  guard !queue.isEmpty else{return}
                   running=true
                   currentTask=Task {
                       let prior=UIApplication.shared.isIdleTimerDisabled
                       UIApplication.shared.isIdleTimerDisabled=true
-                      defer{UIApplication.shared.isIdleTimerDisabled=prior;running=false;currentTask=nil}
-                      var count=0,same=0
-                      for item in queue{
+                      defer{UIApplication.shared.isIdleTimerDisabled=prior;running=false;currentTask=nil;progress58=nil}
+                      var count=0,same=0,failed=0
+                      for (index,item) in queue.enumerated(){
+                          let ticket=UUID()
+                          progress58=ticket
                           do{
                               try Task.checkCancellation()
-                              let prefix="\(count+1)/\(queue.count) · \(item.name)"
+                              let prefix="\(index+1)/\(queue.count) · \(item.name)"
                               note=prefix
+                              errors58.removeValue(forKey:item.id)
                               let result=try await l.send(item){ text in
-                                  Task { @MainActor in if running {note=prefix+"\n"+text} }
+                                  Task { @MainActor in if progress58==ticket {note=prefix+"\n"+text} }
                               }
                               if result=="same"{same+=1}
                               count+=1;sent.insert(item.id);picked.remove(item.id)
                           }catch{
-                              note="\(item.name) · \(Task.isCancelled ? "Пауза" : error.localizedDescription)\nГотово \(count). Для докачки повтори отправку."
-                              return
+                              if Task.isCancelled || error is CancellationError {
+                                  note="Пауза · готово \(count) · ошибок \(failed)"
+                                  return
+                              }
+                              failed+=1
+                              errors58[item.id]=error.localizedDescription
+                              picked.remove(item.id)
+                              if error is URLError {
+                                  note="Передача остановлена · \(item.name) · \(error.localizedDescription)\nГотово \(count). Проверь подключение к ПК."
+                                  return
+                              }
                           }
                       }
-                      note="Готово \(count) · уже в архиве \(same). На iPhone всё сохранено."
+                      note="Готово \(count) из \(queue.count) · уже в архиве \(same) · ошибок \(failed)"
+                      if failed>0{note+="\nПричины под файлами. Выбери нужные для повтора."}
                   }
               }
               var body:some View{
                   NavigationStack {
                       VStack(alignment:.leading,spacing:9){
                           Text(note).font(.footnote).textSelection(.enabled).padding(.horizontal)
-                          Picker("Статус",selection:$filter){ForEach(tabs,id:\.self){s in Text(s).tag(s)}}.pickerStyle(.segmented).padding(.horizontal)
+                          Picker("Статус",selection:Binding(get:{filter},set:{ next in
+                              if next != filter && !running { picked.removeAll();filter=next;note="Выбор действует в текущем разделе" }
+                          })){ForEach(tabs,id:\.self){s in Text(s).tag(s)}}.pickerStyle(.segmented).padding(.horizontal).disabled(running)
                           if filter=="Сверить"{Text("Возможны повторы и прежний мусор. Выбери только нужное.").font(.caption).padding(.horizontal)}
                           if filter=="Получено"{Text("По квитанции ПК. Содержимое повторно не читалось.").font(.caption).padding(.horizontal)}
                           HStack{
@@ -1891,7 +1909,11 @@ jobs:
                               }label:{
                                   HStack{
                                       Tile12(id:row.id)
-                                      VStack(alignment:.leading){Text(row.name).lineLimit(1);Text(row.detail).font(.caption).foregroundStyle(.secondary)}
+                                      VStack(alignment:.leading){
+                                      Text(row.name).lineLimit(1)
+                                      Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                                      if let failure=errors58[row.id] { Text(failure).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true) }
+                                  }
                                       Spacer()
                                       Image(systemName:group(row)=="Получено" ? "checkmark.seal" : (picked.contains(row.id) ? "checkmark.circle.fill":"circle"))
                                   }
@@ -1929,13 +1951,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.16.0</string>
+          	<string>0.17.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>18</string>
+          	<string>19</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
