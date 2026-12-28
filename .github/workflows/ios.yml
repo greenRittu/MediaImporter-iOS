@@ -1,4 +1,4 @@
-name: Media Importer iPhone 0.15
+name: Media Importer iPhone 0.16
 'on':
   workflow_dispatch:
 permissions: {}
@@ -26,6 +26,7 @@ jobs:
               let size: Int
               var saved16: Piece? = nil
               var repair41: Bool? = nil
+              var version57: String? = nil
           }
 
           private func hex(_ digest: SHA256.Digest) -> String {
@@ -218,6 +219,10 @@ jobs:
                   guard sha == t.sha, size == t.size else { return "Оригинал отличается" }
                   guard allow, let parts = t.parts else { return "SHA-256 совпал · просмотр" }
                   guard tagFor(a) == t.tag, safeAsset(a,simpleBurst: !favorite, favorite:favorite) else { return favorite && a.burstIdentifier != nil ? "Серия · защищена" : explain36(a) }
+                  if let v=t.version57 {
+                      guard a.burstIdentifier == nil, version12(a,parts12(a))==v else {return "Версия изменилась или серия"}
+                      if a.mediaType == .video && size<65536 {return "Малый размер видео"}
+                  }
                   if t.repair41 == true {
                       let needed: [(String,PHAssetResource)]
                       do { needed = try resources41(a,resources) } catch { return error.localizedDescription }
@@ -342,6 +347,7 @@ jobs:
                   return try chosen.map { f in
                       guard f.ready, let a = lookup[f.id], a.burstIdentifier == f.asset.burstIdentifier,
                             safeAsset(a,simpleBurst: !batch.favorites53, favorite:batch.favorites53), tagFor(a) == f.target.tag,
+                            (f.target.version57 == nil || f.target.version57 == version12(a,parts12(a))),
                             a.modificationDate == f.asset.modificationDate else { throw fail }
                       return a
                   }
@@ -759,7 +765,7 @@ jobs:
                                   if code.hasPrefix("MIW|"){ reset();wifiCode12=code;status="Импорт по Wi-Fi · очистка отключена";return }
                                   let format = String(code.prefix(4))
                                   guard ["MI3|","MI4|","MI5|","MI6|","MI7|","MI8|","MI9|"].contains(format) else {
-                                      status = "MI 0.15.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
+                                      status = "MI 0.16.0 · QR распознан, но формат не поддерживается. Используй QR из Media Importer."
                                       return
                                   }
                                   Task { await load { try await receive(code) } }
@@ -769,7 +775,7 @@ jobs:
                               Button("Перезапустить сканер") { scanID = UUID() }
                                   .buttonStyle(.bordered).padding(.bottom,8)
                               }
-                              .navigationTitle("QR · MI 0.15.0").navigationBarTitleDisplayMode(.inline)
+                              .navigationTitle("QR · MI 0.16.0").navigationBarTitleDisplayMode(.inline)
                               .toolbar { Button("Закрыть") { camera = false } }
                           }
                       }
@@ -1133,7 +1139,7 @@ jobs:
               let ambiguous = states.values.filter { $0 == "A" }.count
               if ambiguous > 0 { groups["Неоднозначное совпадение"] = ambiguous }
               let missing = total - states.count
-              var lines = ["MI 0.15.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
+              var lines = ["MI 0.16.0 · Сводка проверки", "В списке \(total) · нет среди доступных \(missing)"]
               for k in groups.keys.sorted() { lines.append("\(groups[k] ?? 0) × " + k) }
               return lines.joined(separator:"\n\n")
           }
@@ -1283,9 +1289,15 @@ jobs:
                   batch.title = "♥ Только избранное"
               }
               let rows = batch.items
+              let exact57 = rows.contains { $0.version57 != nil }
+              if exact57 {
+                  guard ["MI7","MI9"].contains(parts[0]), batch.version == 5, batch.live,
+                        Set(rows.compactMap{$0.version57}).count == rows.count,
+                        rows.allSatisfy({validHex($0.version57 ?? "",64) && $0.saved16 == nil && $0.repair41 != true && $0.parts != nil}) else {throw Issue("Неверный список остатков")}
+              }
               guard (1...10000).contains(rows.count),
                     Set(rows.map { $0.tag }).count == rows.count,
-                    Set(rows.map { $0.sha }).count == rows.count,
+                    (exact57 || Set(rows.map { $0.sha }).count == rows.count),
                     rows.allSatisfy({ validHex($0.tag, 64) && validHex($0.sha, 64) && $0.size > 0 && $0.size < 10000000000000 && $0.hints.isEmpty })
               else { throw URLError(.cannotParseResponse) }
               return batch
@@ -1471,6 +1483,8 @@ jobs:
                       return parts
                   }
                   let resources=try current()
+                  var failed57=[String]()
+                  var render57=false
                   var lines=[String]()
                   let fm=FileManager.default
                   let scratch=fm.temporaryDirectory.appendingPathComponent("MI-Wifi13",isDirectory:true)
@@ -1482,6 +1496,7 @@ jobs:
                       let role=role13(r.type.rawValue)
                       let label="Ресурс \(i+1)/\(resources.count) · \(role) · \(r.originalFilename)"
                       update(label)
+                      update(label+" · проверка уже полученных частей")
                       let ready=try await post("ready/"+key).split(separator:"|")
                       if ready.count==2,let length=UInt64(ready[0]),length>0,validHex(String(ready[1]),64){
                           lines.append("\(r.type.rawValue)|\(length)|\(ready[1])|"+name)
@@ -1497,8 +1512,10 @@ jobs:
                       do {try await PHAssetResourceManager.default().writeData(for:r,toFile:path,options:op)}
                       catch {
                           let err=error as NSError
-                          let free=(try? fm.attributesOfFileSystem(forPath:scratch.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
-                          throw Issue("\(item.detail)\n\(label)\nЧтение из Фото · \(err.domain) \(err.code) · свободно \(free/1000000) МБ. Загрузка из iCloud выключена.")
+                          try Task.checkCancellation()
+                          if r.type == .fullSizeVideo && resources.first?.type == .video {render57=true}
+                          failed57.append("№\(i+1) · \(role) · \(err.domain) \(err.code)")
+                          continue
                       }
                       let file=try FileHandle(forReadingFrom:path)
                       defer{try? file.close()}
@@ -1538,10 +1555,84 @@ jobs:
                       lines.append("\(r.type.rawValue)|\(total)|\(hash)|"+name)
                   }
                   _=try current()
+                  if !failed57.isEmpty {
+                      let issue=failed57.joined(separator:", ")
+                      guard render57 else {throw Issue(issue+" · Комплект не завершён. Готовые ресурсы останутся на ПК.")}
+                      do {try await recovery57(item,update)}
+                      catch {throw Issue(issue+" · Экспорт не завершён · "+error.localizedDescription+" · Удаление запрещено")}
+                      throw Issue(issue+" · Отдельный MOV сохранён в WIFI_RECOVERY. Комплект не закрыт. Удаление запрещено.")
+                  }
                   update("Проверка SHA-256 на ПК")
                   let ack=try await post("finish/"+item.version+"/"+item.tag+"/"+item.month,Data(lines.joined(separator:"\n").utf8))
                   guard ack=="ok" || ack=="same" else{throw Issue("Нет подтверждения ПК")}
                   return ack
+              }
+          }
+          private func export57(_ item: Item12, _ path: URL) async throws {
+              guard let a=PHAsset.fetchAssets(withLocalIdentifiers:[item.id],options:nil).firstObject,
+                    !a.isHidden, a.mediaType == .video, version12(a,parts12(a)) == item.version else { throw Issue("Видео изменено") }
+              let opts=PHVideoRequestOptions()
+              opts.version = .current
+              opts.deliveryMode = .highQualityFormat
+              opts.isNetworkAccessAllowed=false
+              let session:AVAssetExportSession = try await withCheckedThrowingContinuation { cont in
+                  PHImageManager.default().requestExportSession(forVideo:a,options:opts,exportPreset:AVAssetExportPresetHighestQuality) { result,info in
+                      if let result { cont.resume(returning:result) }
+                      else if let err=info?[PHImageErrorKey] as? NSError { cont.resume(throwing:err) }
+                      else { cont.resume(throwing:Issue("Фото не предоставило сессию экспорта")) }
+                  }
+              }
+              try Task.checkCancellation()
+              guard session.supportedFileTypes.contains(.mov) else {throw Issue("Экспорт MOV недоступен")}
+              session.outputURL=path
+              session.outputFileType = .mov
+              try await withTaskCancellationHandler(operation:{
+                  try await withCheckedThrowingContinuation { (cont:CheckedContinuation<Void,Error>) in
+                      session.exportAsynchronously {
+                          if session.status == .completed {cont.resume(returning:())}
+                          else if let err=session.error {cont.resume(throwing:err)}
+                          else {cont.resume(throwing:Issue("Экспорт прерван"))}
+                      }
+                  }
+              },onCancel:{session.cancelExport()})
+              try Task.checkCancellation()
+              let tracks=try await AVURLAsset(url:path).loadTracks(withMediaType:.video)
+              guard !tracks.isEmpty else {throw Issue("В экспорте нет видеодорожки")}
+          }
+          extension Link12 {
+              fileprivate func recovery57(_ item:Item12,_ update:@escaping @Sendable(String)->Void) async throws {
+                  let v=item.version
+                  if try await post("saved57/"+v+"/0")=="ok" {return}
+                  let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mov")
+                  defer{try? FileManager.default.removeItem(at:url)}
+                  update("Готовое видео не читается. Экспорт текущей версии в отдельную папку…")
+                  try await export57(item,url)
+                  let file=try FileHandle(forReadingFrom:url)
+                  defer {try? file.close()}
+                  var h=SHA256()
+                  var bytes=0
+                  while let block=try file.read(upToCount:4194304),!block.isEmpty {
+                      try Task.checkCancellation()
+                      h.update(data:block)
+                      bytes+=block.count
+                  }
+                  guard bytes>0 else {throw Issue("Пустой экспорт")}
+                  let sha=hex(h.finalize())
+                  let key=digest("export57|"+v+"|"+sha)+"/0"
+                  let text=try await post("offset/"+key)
+                  guard var offset=Int(text),offset>=0,offset<=bytes else{throw Issue("Сбой позиции экспорта")}
+                  try file.seek(toOffset:UInt64(offset))
+                  while offset<bytes {
+                      try Task.checkCancellation()
+                      guard let chunk=try file.read(upToCount:min(4194304,bytes-offset)),!chunk.isEmpty else{throw Issue("Сбой чтения экспорта")}
+                      let result=try await post("put/"+key+"/\(offset)",chunk,more:offset+chunk.count<bytes)
+                      offset+=chunk.count
+                      guard Int(result)==offset else{throw Issue("Сбой передачи экспорта")}
+                      update("Отдельный экспорт · \(offset*100/bytes)%")
+                  }
+                  guard let a=PHAsset.fetchAssets(withLocalIdentifiers:[item.id],options:nil).firstObject,!a.isHidden,version12(a,parts12(a))==v else {throw Issue("Видео изменено")}
+                  let ack=try await post("save57/"+v+"/0/"+sha)
+                  guard ack=="ok" else {throw Issue("Нет подтверждения экспорта")}
               }
           }
           private struct Tile12:View {
@@ -1838,13 +1929,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.15.0</string>
+          	<string>0.16.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>17</string>
+          	<string>18</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
